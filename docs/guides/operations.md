@@ -192,5 +192,5 @@ On a device:
 
 On the owner machine: revoke the device, and when the deployment is no
 longer wanted, drop the database. The group roles `pgengram_owner`,
-`pgengram_exec`, `pgengram_runtime` and `pgengram_admin` and any `pge_*`
+`pgengram_exec`, `pgengram_runtime`, `pgengram_admin` and `pgengram_host` and any `pge_*`
 logins remain in the cluster until dropped by hand.

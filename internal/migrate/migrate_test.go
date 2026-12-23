@@ -182,6 +182,10 @@ func TestApplyWorksForNonSuperuserInstallerWithCreateRole(t *testing.T) {
 	if err := runtimeConnection.QueryRow(ctx, `SELECT engram.whoami($1::uuid, $2::uuid)`, deploymentID, projectID).Scan(&identity); err != nil {
 		t.Fatalf("whoami as runtime login: %v", err)
 	}
+	// It can also set up a workspace for a host application.
+	if _, err := installerConnection.Exec(ctx, `SELECT engram_host.ensure_workspace('team', 'Team')`); err != nil {
+		t.Fatalf("ensure workspace as non-superuser: %v", err)
+	}
 	// The same non-superuser can export and erase: these run with its own
 	// rights, so a missing grant or policy would show here and nowhere else.
 	var openedJSON []byte

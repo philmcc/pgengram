@@ -134,9 +134,9 @@ func NewDatabase(t testing.TB, cluster ClusterInfo) (databaseName string, adminD
 	return databaseName, cluster.DSN(cluster.User, cluster.Password, databaseName, "disable")
 }
 
-// NewDeployment creates a database, applies every migration and initialises
-// the deployment in the given mode ("standard" or "strict").
-func NewDeployment(t testing.TB, cluster ClusterInfo, deploymentMode string) *Deployment {
+// NewMigratedDatabase creates a database and applies every migration, but does
+// not initialise the deployment, so DeploymentID is empty.
+func NewMigratedDatabase(t testing.TB, cluster ClusterInfo) *Deployment {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -155,12 +155,22 @@ func NewDeployment(t testing.TB, cluster ClusterInfo, deploymentMode string) *De
 	installerConnection.Close(ctx)
 
 	adminPool := OpenPool(t, adminDSN)
-	deployment := &Deployment{Cluster: cluster, DatabaseName: databaseName, AdminDSN: adminDSN, AdminPool: adminPool,
+	return &Deployment{Cluster: cluster, DatabaseName: databaseName, AdminDSN: adminDSN, AdminPool: adminPool,
 		Administrator: admin.New(adminPool)}
-	deployment.DeploymentID, err = deployment.Administrator.InitDeployment(ctx, deploymentMode)
+}
+
+// NewDeployment creates a database, applies every migration and initialises
+// the deployment in the given mode ("standard" or "strict").
+func NewDeployment(t testing.TB, cluster ClusterInfo, deploymentMode string) *Deployment {
+	t.Helper()
+	deployment := NewMigratedDatabase(t, cluster)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	deploymentID, err := deployment.Administrator.InitDeployment(ctx, deploymentMode)
 	if err != nil {
 		t.Fatalf("init deployment: %v", err)
 	}
+	deployment.DeploymentID = deploymentID
 	return deployment
 }
 
@@ -281,4 +291,34 @@ func (d *Deployment) MustAgentLogin(t testing.TB, workspaceID, deviceID, agentKi
 	dsn := d.Cluster.DSN(issued.LoginName, issued.Password, d.DatabaseName, "disable")
 	return &AgentLogin{LoginName: issued.LoginName, Password: issued.Password, DSN: dsn, Pool: OpenPool(t, dsn),
 		WorkspaceID: workspaceID, DeviceID: deviceID, PrincipalID: issued.PrincipalID}
+}
+
+// MustPlainLogin creates a login with no pgengram role and opens a pool as it.
+func (d *Deployment) MustPlainLogin(t testing.TB) *pgxpool.Pool {
+	t.Helper()
+	return OpenPool(t, d.createLogin(t, ""))
+}
+
+// MustHostLogin creates the login of a host application, a member of
+// pgengram_host, and opens a pool as that login.
+func (d *Deployment) MustHostLogin(t testing.TB) *pgxpool.Pool {
+	t.Helper()
+	return OpenPool(t, d.createLogin(t, "pgengram_host"))
+}
+
+// createLogin creates a login that inherits groupRole, when one is given, and
+// returns its DSN.
+func (d *Deployment) createLogin(t testing.TB, groupRole string) string {
+	t.Helper()
+	loginName, password := "test_login_"+RandomToken(8), RandomToken(16)
+	statements := []string{"CREATE ROLE " + loginName + " LOGIN INHERIT PASSWORD '" + password + "'"}
+	if groupRole != "" {
+		statements = append(statements, "GRANT "+groupRole+" TO "+loginName)
+	}
+	for _, statement := range statements {
+		if _, err := d.AdminPool.Exec(context.Background(), statement); err != nil {
+			t.Fatalf("create login in group %q: %v", groupRole, err)
+		}
+	}
+	return d.Cluster.DSN(loginName, password, d.DatabaseName, "disable")
 }

@@ -31,10 +31,10 @@ You need:
 What pgengram creates:
 
 - **One database** holds everything. You create it empty; pgengram fills it.
-- Inside it, **two schemas** (a schema is a named folder of tables):
-  `engram` and `engram_admin`. pgengram puts nothing outside them.
-- **Four group roles** that cannot log in: `pgengram_owner`,
-  `pgengram_exec`, `pgengram_runtime` and `pgengram_admin`. A role is
+- Inside it, **three schemas** (a schema is a named folder of tables):
+  `engram`, `engram_admin` and `engram_host`. pgengram puts nothing outside them.
+- **Five group roles** that cannot log in: `pgengram_owner`,
+  `pgengram_exec`, `pgengram_runtime`, `pgengram_admin` and `pgengram_host`. A role is
   PostgreSQL's word for a user or a group.
 - **One narrow login per agent, per computer**, named `pga_` plus random
   letters. (Logins for [a single project](per-project-logins.md) are named `pge_`.)
@@ -719,7 +719,7 @@ Roles are not in the backup, so the new server must have them first.
    databases owned by it: `pgengram` and a temporary `pgengram_roles`
    (Path B, steps 1 to 4).
 2. Point a URL file at `pgengram_roles` and run
-   `pgengram init --dsn-file FILE`. This creates the four group roles. You
+   `pgengram init --dsn-file FILE`. This creates the five group roles. You
    should see `"deployment_created": true`.
 3. As a superuser, `pg_restore` the backup into the empty `pgengram`
    database, as above. Then drop `pgengram_roles`.
@@ -791,7 +791,7 @@ You should see how many events and sessions were removed.
    ```sql
    DROP DATABASE pgengram;
    SELECT format('DROP ROLE %I', rolname) FROM pg_roles WHERE rolname ~ '^pg[ae]_[0-9a-f]{24}$' \gexec
-   DROP ROLE pgengram_runtime, pgengram_admin, pgengram_exec, pgengram_owner;
+   DROP ROLE pgengram_host, pgengram_runtime, pgengram_admin, pgengram_exec, pgengram_owner;
    ```
 
    You should see `DROP DATABASE` and one `DROP ROLE` per role. For Path B

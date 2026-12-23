@@ -592,14 +592,37 @@ func TestCatalogueInvariantsNoPublicExecuteFixedSearchPathForcedRLSAndSafeRuntim
 	}
 	assertEmpty("functions executable by PUBLIC", `
 		SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-		 WHERE n.nspname IN ('engram', 'engram_admin') AND has_function_privilege('public', p.oid, 'EXECUTE')`)
+		 WHERE n.nspname IN ('engram', 'engram_admin', 'engram_host') AND has_function_privilege('public', p.oid, 'EXECUTE')`)
 	assertEmpty("functions without a fixed search_path", `
 		SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-		 WHERE n.nspname IN ('engram', 'engram_admin')
+		 WHERE n.nspname IN ('engram', 'engram_admin', 'engram_host')
 		   AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(p.proconfig, '{}')) c WHERE c = 'search_path=pg_catalog, engram, pg_temp')`)
 	assertEmpty("SECURITY DEFINER functions not owned by the non-owner executor", `
 		SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 		 WHERE n.nspname IN ('engram', 'engram_admin') AND p.prosecdef AND pg_get_userbyid(p.proowner) <> 'pgengram_exec'`)
+	assertEmpty("host functions not SECURITY DEFINER owned by pgengram_admin", `
+		SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		 WHERE n.nspname = 'engram_host' AND NOT (p.prosecdef AND pg_get_userbyid(p.proowner) = 'pgengram_admin')`)
+	assertEmpty("host functions executable by any role but pgengram_host and their owner", `
+		SELECT p.oid::regprocedure::text || ' by ' || r.rolname
+		  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		 CROSS JOIN pg_roles r
+		 WHERE n.nspname = 'engram_host' AND r.rolname IN ('pgengram_runtime', 'pgengram_exec', $1)
+		   AND has_function_privilege(r.oid, p.oid, 'EXECUTE')`, login.LoginName)
+	assertEmpty("privileges of pgengram_host outside engram_host", `
+		SELECT 'function ' || p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		 WHERE n.nspname IN ('engram', 'engram_admin') AND has_function_privilege('pgengram_host', p.oid, 'EXECUTE')
+		UNION ALL
+		SELECT 'table ' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		 WHERE n.nspname = 'engram' AND c.relkind = 'r'
+		   AND has_table_privilege('pgengram_host', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+		UNION ALL
+		SELECT 'schema ' || nspname FROM pg_namespace WHERE nspname LIKE 'engram%'
+		   AND (has_schema_privilege('pgengram_host', oid, 'CREATE')
+		        OR (nspname <> 'engram_host' AND has_schema_privilege('pgengram_host', oid, 'USAGE')))
+		UNION ALL
+		SELECT 'member of ' || g.rolname FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+		 WHERE m.member = 'pgengram_host'::regrole`)
 	assertEmpty("internal or admin functions executable by a runtime login", `
 		SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 		 WHERE (n.nspname = 'engram_admin' OR (n.nspname = 'engram' AND p.proname LIKE '\_%'))
@@ -623,7 +646,7 @@ func TestCatalogueInvariantsNoPublicExecuteFixedSearchPathForcedRLSAndSafeRuntim
 		SELECT r.rolname || ' in ' || g.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member JOIN pg_roles g ON g.oid = m.roleid
 		 WHERE r.rolname = $1 AND (g.rolname <> 'pgengram_runtime' OR m.set_option OR m.admin_option)`, login.LoginName)
 	assertEmpty("schema privileges for PUBLIC", `
-		SELECT nspname FROM pg_namespace WHERE nspname IN ('engram', 'engram_admin')
+		SELECT nspname FROM pg_namespace WHERE nspname IN ('engram', 'engram_admin', 'engram_host')
 		   AND (has_schema_privilege('public', oid, 'USAGE') OR has_schema_privilege('public', oid, 'CREATE'))`)
 	if !strings.HasPrefix(login.LoginName, "pge_") || strings.Contains(login.LoginName, "laptop") || strings.Contains(login.LoginName, "claude") {
 		t.Errorf("login names must be opaque, got %s", login.LoginName)
@@ -969,7 +992,7 @@ func TestStoredInstructionTextStaysInertAndNoAdminToolsExist(t *testing.T) {
 	// The complete callable surface of a runtime login is the eight tools plus the handshake.
 	rows, err := fixture.Deployment.AdminPool.Query(ctx, `
 		SELECT n.nspname || '.' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-		 WHERE n.nspname IN ('engram', 'engram_admin') AND has_function_privilege($1, p.oid, 'EXECUTE') ORDER BY 1`, fixture.Login.LoginName)
+		 WHERE n.nspname IN ('engram', 'engram_admin', 'engram_host') AND has_function_privilege($1, p.oid, 'EXECUTE') ORDER BY 1`, fixture.Login.LoginName)
 	if err != nil {
 		t.Fatal(err)
 	}
