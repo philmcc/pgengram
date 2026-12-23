@@ -53,7 +53,8 @@ for target in $targets; do
     -ldflags "-s -w -X github.com/philmcc/pgengram/internal/cli.Version=$version" \
     -o "dist/work/$name/pgengram" "$package"
   cp LICENSE README.md "$notices" "dist/work/$name/"
-  tar -czf "dist/$name.tar.gz" -C "dist/work/$name" pgengram LICENSE README.md THIRD_PARTY_NOTICES
+  # No user name, group or macOS extras from this computer in the archive.
+  COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -czf "dist/$name.tar.gz" -C "dist/work/$name" pgengram LICENSE README.md THIRD_PARTY_NOTICES
 done
 rm -rf dist/work
 (cd dist && shasum -a 256 ./*.tar.gz | sed 's| \./| |' > checksums.txt)
