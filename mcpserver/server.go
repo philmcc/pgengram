@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 
@@ -149,6 +150,13 @@ func New(options Options) *mcp.Server {
 	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "pgengram", Version: options.Version}, &mcp.ServerOptions{
 		Instructions: instructions,
 		Capabilities: &mcp.ServerCapabilities{},
+		// From 2026-07-28 on, a client may ask for `server/discover` and fall
+		// back to `initialize` when the answer is slow, as OpenCode 2 does. The
+		// SDK (1.8.0) then refuses `initialize` as a duplicate and the client
+		// drops the connection, so only the earlier versions are offered.
+		SupportedProtocolVersions: slices.DeleteFunc(mcp.SupportedProtocolVersions(), func(version string) bool {
+			return version >= "2026-07-28"
+		}),
 	})
 	register(state, mcpServer, "resume_work", false,
 		"Resume unfinished work in this project. Give case_id, or the exact subject, or a short query. Returns one bounded brief (next action, verified facts, unresolved items, rejected approaches, process trace, staleness warnings), or candidate titles to choose from, or 'none'.",
@@ -383,7 +391,7 @@ func Describe(err error) (code, message, fixSuggestion string) {
 	case errors.Is(err, pgengram.ErrAccessDenied):
 		return code, "access denied; the device credential may be revoked or expired", "Ask the deployment owner to issue a new device descriptor, then `pgengram connect` and `pgengram bind`."
 	case errors.Is(err, pgengram.ErrSchemaIncompatible):
-		return code, err.Error(), "Upgrade pgengram, or have the owner run `pgengram init` to apply migrations."
+		return code, err.Error(), "If pgengram was updated while this program was running, stop it and start it again (restart the agent, or the dashboard). Otherwise upgrade pgengram, or have the owner run `pgengram init` to apply migrations."
 	case errors.Is(err, pgengram.ErrConnectionLimit):
 		return code, "the database refused another connection; nothing was read or written", "Most likely this device credential is at its connection limit because other pgengram processes use the same binding: close idle agent sessions or terminals for this checkout and retry. Otherwise the server itself is out of connections."
 	case errors.Is(err, pgengram.ErrDatabaseUnavailable):
