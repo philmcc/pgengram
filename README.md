@@ -36,19 +36,27 @@ What each agent supports is in
 
 ## Install
 
-You need Go 1.26 or newer, git, and a PostgreSQL 16, 17 or 18 database. No
-extensions are needed. Developed on macOS; the tests also run on Linux.
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```bash
+brew install philmcc/tap/pgengram
+```
+
+Or download the program for your system from the
+[releases page](https://github.com/philmcc/pgengram/releases), or build it
+with Go 1.26 or newer and git:
 
 ```bash
 git clone https://github.com/philmcc/pgengram.git
-```
-
-```bash
 cd pgengram && make build
 ```
 
-Copy `bin/pgengram` to a permanent folder on your PATH: your agents' settings
-will point at that file.
+If you do not use Homebrew, put `pgengram` in a permanent folder on your PATH:
+your agents' settings will point at that file.
+
+You also need a PostgreSQL 16, 17 or 18 database, with no extensions.
+pgengram is used daily on macOS; on Linux only its tests have been run. It
+does not run on Windows.
 
 ## Set up
 

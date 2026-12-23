@@ -343,7 +343,8 @@ pgengram events prune --workspace WORKSPACE_ID --dsn-file ~/pgengram-admin.url
 
 ## Updating pgengram
 
-1. Update the program on every computer.
+1. Update the program on every computer (`brew upgrade pgengram` if you used
+   Homebrew).
 2. On one computer run `pgengram setup --dsn-file ~/pgengram-admin.url`
    again. It updates the database and shows any change to the agents'
    settings. On the others run `pgengram install AGENT` for each agent.

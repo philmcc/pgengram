@@ -21,11 +21,10 @@ copy, followed by what you should see.
 
 You need:
 
-- The `pgengram` executable on your PATH. To build it you need Go 1.26 or
-  newer and git: clone this repository, run `make build`, and copy
-  `bin/pgengram` to a folder on your PATH. Put it somewhere permanent
-  before you run setup: your agents' settings will point at that exact
-  file.
+- The `pgengram` executable on your PATH: see
+  [Install](../../README.md#install). If you do not use Homebrew, put it
+  somewhere permanent before you run setup: your agents' settings will point
+  at that exact file.
 - PostgreSQL 16, 17 or 18. No extensions are needed.
 - For the local path only: Docker.
 
