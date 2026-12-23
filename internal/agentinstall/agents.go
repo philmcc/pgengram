@@ -3,6 +3,7 @@ package agentinstall
 import (
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // The agent kinds, as passed to `--agent`.
@@ -196,61 +197,64 @@ func openCodeConfigurationFilePath(configurationDirectory string) string {
 	return jsonPath
 }
 
-// openCodeUsesLegacyMCPLayout reports whether the configuration lists servers
-// directly under "mcp" (the layout before "mcp.servers"): there is an "mcp"
-// object without "servers" that already holds a server definition.
-func openCodeUsesLegacyMCPLayout(root *jsonNode) bool {
-	mcpObject := root.member("mcp")
-	if !mcpObject.isObject() || mcpObject.member("servers") != nil {
-		return false
+// The two places OpenCode reads tool servers from. OpenCode 2 reads both.
+// OpenCode 1 does not start when it finds "mcp.servers".
+var (
+	openCodeSharedLayoutPath   = []string{"mcp"}
+	openCodeVersion2LayoutPath = []string{"mcp", "servers"}
+)
+
+// openCodeHoldsVersion2Servers reports whether "mcp.servers" is there for
+// anything but pgengram, which means that the file is not for OpenCode 1.
+func openCodeHoldsVersion2Servers(root *jsonNode) bool {
+	servers := memberAtPath(root, openCodeVersion2LayoutPath)
+	if !servers.isObject() || servers.member("type") != nil {
+		return false // absent, or a server of the older layout named "servers"
 	}
-	for _, member := range mcpObject.members {
-		if member.name != mcpServerName && member.value.member("type") != nil {
-			return true
-		}
-	}
-	return false
+	return len(servers.members) != 1 || servers.members[0].name != mcpServerName
 }
 
 // openCodeMCPServerFile returns the managed OpenCode configuration file. The
-// server is registered under "mcp.servers" as the current documentation says
-// (https://opencode.ai/docs/mcp-servers/), or directly under "mcp" when the
-// file already uses that older layout.
+// server is registered directly under "mcp", which both OpenCode versions
+// read, or under "mcp.servers" when the file already lists others there.
 func openCodeMCPServerFile(path, executablePath string) managedFile {
 	serverNode := newJSONObject(
 		newJSONMember("type", newJSONString("local")),
 		newJSONMember("command", newJSONStringArray(append([]string{executablePath}, mcpServerArguments(agentKindOpenCode)...)...)),
 	)
-	currentLayoutPath, legacyLayoutPath := []string{"mcp", "servers"}, []string{"mcp"}
+	layoutPaths := func(root *jsonNode) (wanted, other []string) {
+		if openCodeHoldsVersion2Servers(root) {
+			return openCodeVersion2LayoutPath, openCodeSharedLayoutPath
+		}
+		return openCodeSharedLayoutPath, openCodeVersion2LayoutPath
+	}
 	return jsonManagedFile(jsonManagedFileSpecification{
 		path:    path,
 		purpose: PurposeMCPServer,
 		// https://opencode.ai/docs/config/#format
 		allowsComments: true,
 		installInto: func(root *jsonNode) (string, []string, error) {
-			description := "register the pgengram MCP server (local stdio)"
-			if openCodeUsesLegacyMCPLayout(root) {
-				notes := []string{path + " lists MCP servers directly under \"mcp\", so pgengram is added the same way. If you move your servers under \"mcp.servers\" for a newer OpenCode, run the install again."}
-				return description, notes, setMemberAtPath(root, legacyLayoutPath, mcpServerName, serverNode)
+			wantedPath, otherPath := layoutPaths(root)
+			if err := setMemberAtPath(root, wantedPath, mcpServerName, serverNode); err != nil {
+				return "", nil, err
 			}
-			if legacyServer := root.member("mcp").member(mcpServerName); legacyServer != nil && legacyServer.member("type") != nil {
-				removeMemberAtPath(root, legacyLayoutPath, mcpServerName)
-			}
-			return description, nil, setMemberAtPath(root, currentLayoutPath, mcpServerName, serverNode)
+			removeMemberAtPath(root, otherPath, mcpServerName)
+			return "register the pgengram MCP server (local stdio)", nil, nil
 		},
 		uninstallFrom: func(root *jsonNode) string {
-			removeMemberAtPath(root, currentLayoutPath, mcpServerName)
-			if legacyServer := root.member("mcp").member(mcpServerName); legacyServer != nil && legacyServer.member("type") != nil {
-				removeMemberAtPath(root, legacyLayoutPath, mcpServerName)
-			}
+			removeMemberAtPath(root, openCodeVersion2LayoutPath, mcpServerName)
+			removeMemberAtPath(root, openCodeSharedLayoutPath, mcpServerName)
 			return "remove the pgengram MCP server registration"
 		},
 		inspect: func(root *jsonNode) partStatus {
-			foundServerNode := memberAtPath(root, []string{"mcp", "servers", mcpServerName})
-			if foundServerNode == nil && openCodeUsesLegacyMCPLayout(root) {
-				foundServerNode = memberAtPath(root, []string{"mcp", mcpServerName})
+			wantedPath, otherPath := layoutPaths(root)
+			status := inspectMCPServerNode(memberAtPath(root, wantedPath).member(mcpServerName), serverNode, agentKindOpenCode)
+			if memberAtPath(root, otherPath).member(mcpServerName) != nil {
+				status.installed = true
+				status.problems = append(status.problems, "the pgengram MCP server is registered under \""+strings.Join(otherPath, ".")+
+					"\", which not every OpenCode version reads; run `pgengram install opencode` to move it")
 			}
-			return inspectMCPServerNode(foundServerNode, serverNode, agentKindOpenCode)
+			return status
 		},
 	})
 }

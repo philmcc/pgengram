@@ -1220,17 +1220,15 @@ func TestPlanInstall_OpenCodeUsesJsoncFileWhenThatIsWhatExistsAndLegacyMcpLayout
 		}
 		mustApply(t, plan, options)
 		var config struct {
-			Mcp struct {
-				Servers map[string]struct {
-					Type    string   `json:"type"`
-					Command []string `json:"command"`
-				} `json:"servers"`
+			Mcp map[string]struct {
+				Type    string   `json:"type"`
+				Command []string `json:"command"`
 			} `json:"mcp"`
 		}
 		if err := json.Unmarshal(mustReadFile(t, jsoncPath), &config); err != nil {
 			t.Fatal(err)
 		}
-		server := config.Mcp.Servers["pgengram"]
+		server := config.Mcp["pgengram"]
 		wantCommand := []string{testExecutablePath, "mcp", "--stdio", "--auto", "--agent", "opencode"}
 		if server.Type != "local" || !reflect.DeepEqual(server.Command, wantCommand) {
 			t.Errorf("server = %+v", server)
@@ -1256,9 +1254,6 @@ func TestPlanInstall_OpenCodeUsesJsoncFileWhenThatIsWhatExistsAndLegacyMcpLayout
 		if config["mcp"]["pgengram"]["type"] != "local" || config["mcp"]["servers"] != nil {
 			t.Errorf("want mcp.pgengram beside the existing legacy entry:\n%s", mustReadFile(t, configPath))
 		}
-		if !strings.Contains(strings.Join(plan.Notes, "\n"), "mcp.servers") {
-			t.Errorf("want a note about the layout, got %v", plan.Notes)
-		}
 		status, _ := Inspect("opencode", options)
 		if !status.MCPInstalled || len(status.Problems) != 0 {
 			t.Errorf("Inspect = %+v", status)
@@ -1268,6 +1263,46 @@ func TestPlanInstall_OpenCodeUsesJsoncFileWhenThatIsWhatExistsAndLegacyMcpLayout
 			t.Errorf("not restored:\n%s", restored)
 		}
 	})
+}
+
+// OpenCode 1 does not start when its settings hold "mcp.servers".
+func TestPlanInstall_OpenCodeNeverIntroducesTheLayoutThatVersion1Refuses(t *testing.T) {
+	ours := `{"type": "local", "command": ["/old/pgengram"]}`
+	for name, testCase := range map[string]struct {
+		original                  string
+		wantsServers              bool
+		problemBeforeInstallation string
+	}{
+		"no settings yet":                      {original: ""},
+		"empty settings":                       {original: `{}`},
+		"written by an earlier pgengram":       {original: `{"mcp": {"servers": {"pgengram": ` + ours + `}}}`, problemBeforeInstallation: "mcp.servers"},
+		"an old server named servers":          {original: `{"mcp": {"servers": {"type": "local", "command": ["x"]}}}`, wantsServers: true},
+		"others in the version 2 layout":       {original: `{"mcp": {"servers": {"other": {"type": "local", "command": ["x"]}}}}`, wantsServers: true},
+		"others in version 2, ours in the old": {original: `{"mcp": {"pgengram": ` + ours + `, "servers": {"other": {"type": "local", "command": ["x"]}}}}`, wantsServers: true, problemBeforeInstallation: "\"mcp\""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			options := newTestOptions(t)
+			path := filepath.Join(options.HomeDirectory, ".config/opencode/opencode.json")
+			if testCase.original != "" {
+				writeHomeFile(t, options, ".config/opencode/opencode.json", testCase.original)
+			}
+			if status, err := Inspect("opencode", options); err != nil || !strings.Contains(strings.Join(status.Problems, "\n"), testCase.problemBeforeInstallation) {
+				t.Errorf("before: %+v %v", status, err)
+			}
+			mustApply(t, mustPlanInstall(t, "opencode", options), options)
+			installed := string(mustReadFile(t, path))
+			if strings.Contains(installed, `"servers"`) != testCase.wantsServers || strings.Count(installed, `"pgengram"`) != 1 || strings.Contains(installed, "/old/pgengram") {
+				t.Errorf("installed:\n%s", installed)
+			}
+			if status, err := Inspect("opencode", options); err != nil || !status.MCPInstalled || len(status.Problems) != 0 {
+				t.Errorf("after: %+v %v", status, err)
+			}
+			mustApply(t, mustPlanUninstall(t, "opencode", options), options)
+			if left, _ := os.ReadFile(path); strings.Contains(string(left), "pgengram") {
+				t.Errorf("left behind:\n%s", left)
+			}
+		})
+	}
 }
 
 func TestPlanInstall_OpenCodeRefusesToOverwriteAPluginFileThatIsNotOurs(t *testing.T) {

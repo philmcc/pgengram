@@ -69,7 +69,7 @@ pgengram doctor
 | Claude Code | `~/.claude/settings.json` (hooks), `~/.claude.json` (tool server), `~/.claude/CLAUDE.md` | Start a new session | Against Claude Code 2.1.334, live |
 | Codex | `~/.codex/hooks.json`, `~/.codex/config.toml`, `~/.codex/AGENTS.md` | Approve the hooks with `/hooks` in Codex, and again after a pgengram update changes them | Hook payloads recorded from codex-cli 0.180 |
 | Antigravity | `~/.gemini/config/hooks.json`, `~/.gemini/config/mcp_config.json`, `~/.gemini/AGENTS.md` | Restart Antigravity | A first real session in the app |
-| OpenCode | `~/.config/opencode/plugins/pgengram.ts`, `opencode.json`, `AGENTS.md` (see below) | Restart OpenCode | Against OpenCode 2.6.7, with a scripted model |
+| OpenCode | `~/.config/opencode/plugins/pgengram.ts`, `opencode.json`, `AGENTS.md` (see below) | Restart OpenCode | Against OpenCode 2.6.7, with a scripted model; on OpenCode 1 (1.14.28) only that it starts and connects to the tools |
 | Grok Build | `~/.cursor/hooks.json`, `~/.cursor/mcp.json` | Restart Grok Build | A first real session in the desktop app 3.35.19 |
 
 "A first real session" means a prompt, the briefing and the end of the turn were
@@ -79,6 +79,11 @@ tested with payloads built from the vendor's documentation.
 OpenCode allows comments and trailing commas in its settings; pgengram adds
 its entry without touching them. If it finds no safe place, it changes
 nothing and prints what to add by hand.
+
+pgengram adds its tool server directly under `mcp`, which OpenCode 1 and 2
+both read. It uses `mcp.servers` only when you already have other servers
+there: OpenCode 1 does not start with a file that has `mcp.servers`. If an
+earlier pgengram put it there, `pgengram install opencode` moves it.
 
 OpenCode reads `~/.claude/CLAUDE.md` as long as it has no global `AGENTS.md`
 of its own. When you have the first and not the second, pgengram creates no
