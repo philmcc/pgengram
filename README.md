@@ -28,8 +28,8 @@ Status: early. Expect changes before 1.0.
 |---|---|
 | Claude Code | Used daily |
 | Codex | Used daily |
-| OpenCode | Checked with the real program and a scripted model. Not warned before an edit |
-| Antigravity, Grok Build | Seen working in a first real session; edits and warnings only tested with made-up payloads |
+| OpenCode | Recorded and briefed in real sessions. Not warned before an edit |
+| Antigravity, Grok Build | Recorded in real sessions, edits included. Warnings about other agents not yet seen in one |
 
 What each agent supports is in
 [what each agent needs](docs/guides/automatic-capture.md#what-each-agent-needs).

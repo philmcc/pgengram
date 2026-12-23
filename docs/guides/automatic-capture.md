@@ -68,13 +68,13 @@ pgengram doctor
 |---|---|---|---|
 | Claude Code | `~/.claude/settings.json` (hooks), `~/.claude.json` (tool server), `~/.claude/CLAUDE.md` | Start a new session | Against Claude Code 2.1.334, live |
 | Codex | `~/.codex/hooks.json`, `~/.codex/config.toml`, `~/.codex/AGENTS.md` | Approve the hooks with `/hooks` in Codex, and again after a pgengram update changes them | Hook payloads recorded from codex-cli 0.180 |
-| Antigravity | `~/.gemini/config/hooks.json`, `~/.gemini/config/mcp_config.json`, `~/.gemini/AGENTS.md` | Restart Antigravity | A first real session in the app |
-| OpenCode | `~/.config/opencode/plugins/pgengram.ts`, `opencode.json`, `AGENTS.md` (see below) | Restart OpenCode | Against OpenCode 2.6.7, with a scripted model; on OpenCode 1 (1.14.28) only that it starts and connects to the tools |
-| Grok Build | `~/.cursor/hooks.json`, `~/.cursor/mcp.json` | Restart Grok Build | A first real session in the desktop app 3.35.19 |
+| Antigravity | `~/.gemini/config/hooks.json`, `~/.gemini/config/mcp_config.json`, `~/.gemini/AGENTS.md` | Restart Antigravity | Real sessions in the app |
+| OpenCode | `~/.config/opencode/plugins/pgengram.ts`, `opencode.json`, `AGENTS.md` (see below) | Restart OpenCode | Real sessions in OpenCode 2.6.7; on OpenCode 1 (1.14.28) only that it starts and connects to the tools |
+| Grok Build | `~/.cursor/hooks.json`, `~/.cursor/mcp.json` | Restart Grok Build | Real sessions in the desktop app 3.35.19 |
 
-"A first real session" means a prompt, the briefing and the end of the turn were
-seen in the real app; edits, failures and warnings about other agents were only
-tested with payloads built from the vendor's documentation.
+In Antigravity and Grok Build, prompts, edits and the end of a turn were seen
+in the real app. Failures, and warnings about other agents, were only tested
+with payloads built from the vendor's documentation.
 
 OpenCode allows comments and trailing commas in its settings; pgengram adds
 its entry without touching them. If it finds no safe place, it changes
