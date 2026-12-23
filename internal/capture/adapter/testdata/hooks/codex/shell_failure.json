@@ -1,0 +1,1 @@
+{"session_id":"codex-session-0001","transcript_path":null,"cwd":"/fake/projects/example-app","model":"fake-codex-model","turn_id":"turn-fake-01","hook_event_name":"PostToolUse","tool_name":"exec_command","tool_use_id":"call_fake_0002","tool_input":{"command":"go build ./missing"},"tool_response":{"stdout":"","stderr":"pattern ./missing: directory not found","exit_code":1}}

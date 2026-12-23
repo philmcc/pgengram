@@ -1,0 +1,1 @@
+{"session_id":"codex-session-0001","transcript_path":null,"cwd":"/fake/projects/example-app","model":"fake-codex-model","turn_id":"turn-fake-01","hook_event_name":"PostToolUse","tool_name":"mcp__fake_tracker__create_issue","tool_use_id":"call_fake_0005","tool_input":{"title":"Fake issue title"},"tool_response":{"content":[{"type":"text","text":"created FAKE-1"}]}}

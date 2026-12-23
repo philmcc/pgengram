@@ -1,0 +1,1 @@
+{"session_id":"claude-session-0001","transcript_path":"/fake/home/.claude/projects/example-app/claude-session-0001.jsonl","cwd":"/fake/projects/example-app","permission_mode":"default","hook_event_name":"PostToolUseFailure","tool_name":"Read","tool_use_id":"toolu_fake_0009","tool_input":{"file_path":"/fake/projects/example-app/absent.go"},"error":"File does not exist."}

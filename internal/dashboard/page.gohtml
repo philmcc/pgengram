@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · pgengram</title><link rel="stylesheet" href="{{.Base}}/style.css"></head><body>
+<header><div class="bar">
+<a class="brand" href="{{.Base}}/">pgengram</a>
+<nav><a href="{{.Base}}/"{{if eq .Page "projects"}} aria-current="page"{{end}}>Projects</a>
+<a href="{{.Base}}/health"{{if eq .Page "health"}} aria-current="page"{{end}}>Health</a></nav>
+{{with .Status}}<div class="status">
+{{if .Paused}}<span class="dot bad"></span>Recording paused
+{{else if .ConsecutiveFailures}}<span class="dot bad"></span>Not reaching the database, {{.EventsWaiting}} waiting
+{{else}}<span class="dot good"></span>Recording{{with .LastRecordedAt}}, last event {{ago .}}{{end}}{{end}}</div>{{end}}
+</div></header>
+<main>
+{{if .Notice}}<p class="banner good" role="status">{{.Notice}}</p>{{end}}
+{{if .Problem}}<p class="banner bad" role="alert">{{.Problem}}</p>{{end}}
+
+{{if eq .Page "projects"}}
+<h1>Projects</h1>
+{{if .Workspace}}<section class="workspace">{{range .Workspace}}<article class="card">
+<h2>{{if .IsRecordedHere}}<a href="{{$.Base}}/project/{{.ProjectID}}">{{.ProjectTitle}}</a>{{else}}{{.ProjectTitle}}{{end}}</h2>
+<p class="muted">{{if .WorkingNow}}<span class="state active">Working now: {{range $index, $alias := .WorkingNow}}{{if $index}}, {{end}}{{$alias}}{{end}}</span> · {{end}}last active {{ago .LastActiveAt}}{{with .LastAgent}} with {{.}}{{end}}</p>
+{{if .RecentSessions}}<ul>{{range .RecentSessions}}<li>{{if .EndsWithQuestion}}<span class="tag">Asked you</span> {{end}}{{.LastRequest}}
+<div class="muted">{{.PrincipalAlias}}, {{ago .LastEventAt}}{{with .SourceBranch}} · {{.}}{{end}}{{with amount .UncommittedFiles "uncommitted file"}} · {{.}}{{end}}{{with amount .UnpushedCommits "unpushed commit"}} · {{.}}{{end}}</div>
+{{with .LastMessage}}<div class="text">{{.}}</div>{{end}}</li>{{end}}</ul>
+{{with amount .MoreSessions "more session"}}<p class="muted">{{.}}</p>{{end}}
+{{else}}{{with .LastRequest}}<p class="statement">Last request: {{.}}</p>{{end}}{{end}}
+{{if .OpenWork}}<ul>{{range .OpenWork}}<li>{{.Title}}{{with .NextStep}}<div class="muted">Next: {{.}}</div>{{end}}</li>{{end}}</ul>{{end}}</article>{{end}}</section>
+<h2>Recorded on this computer</h2>{{end}}
+{{if .Projects}}<div class="scroll"><table>
+<thead><tr><th>Project</th><th>Last activity</th><th class="number">Sessions</th><th class="number">Events</th><th>Agents</th><th>To review</th></tr></thead><tbody>
+{{range .Projects}}<tr>
+{{if .Unavailable}}<td>{{.Title}}</td><td colspan="5" class="muted">Could not be read ({{.Unavailable}})</td>
+{{else}}<td><a class="strong" href="{{$.Base}}/project/{{.ProjectID}}">{{.Title}}</a></td>
+<td>{{if .LastEventAt.IsZero}}<span class="muted">none yet</span>{{else}}<time datetime="{{iso .LastEventAt}}" title="{{when .LastEventAt}}">{{ago .LastEventAt}}</time>{{end}}</td>
+<td class="number">{{len .Sessions}}{{if .MoreSessions}}+{{end}}</td><td class="number">{{.EventCount}}{{if .MoreSessions}}+{{end}}</td><td>{{.Agents}}</td>
+<td>{{if .Proposals}}<a href="{{$.Base}}/project/{{.ProjectID}}#proposals">{{len .Proposals}}</a>{{else}}<span class="muted">none</span>{{end}}</td>{{end}}
+</tr>{{end}}</tbody></table></div>
+<p class="muted">Projects recorded by the agents on this computer. Reload the page to update it.</p>
+{{else}}<p>Nothing has been recorded on this computer yet. Start a new agent session, then reload this page.</p>{{end}}
+{{end}}
+
+{{if eq .Page "project"}}{{with .Project}}
+<p class="crumbs"><a href="{{$.Base}}/">Projects</a></p>
+<h1>{{.Title}}</h1>
+{{if .PartialProblem}}<p class="banner bad" role="alert">Could not read {{.PartialProblem}}.</p>{{end}}
+
+{{if .Proposals}}<section id="proposals"><h2>Proposals to review</h2>
+<p class="muted">A model drew these from recorded sessions. Nobody has checked them yet. Accepting one makes it part of this project's memory.</p>
+{{$project := .}}{{range .Proposals}}<article class="card">
+<p class="tags"><span class="tag">{{words .Kind}}</span></p>
+<p class="statement">{{.Summary}}</p>
+{{if .Reason}}<p class="muted">{{.Reason}}</p>{{end}}
+<div class="actions">
+<form method="post" action="{{$.Base}}/project/{{$project.ProjectID}}/proposal/{{.ClaimID}}/accept"><input type="hidden" name="request_id" value="{{.RequestID}}"><button class="primary">Accept</button></form>
+<form method="post" action="{{$.Base}}/project/{{$project.ProjectID}}/proposal/{{.ClaimID}}/reject"><input type="hidden" name="request_id" value="{{.RequestID}}"><button>Reject</button></form>
+{{if .ExtractedFrom.SessionID}}<a href="{{$.Base}}/project/{{$project.ProjectID}}/session/{{.ExtractedFrom.SessionID}}">See the session</a>{{if .ExtractedFrom.EventSequences}}<span class="muted">steps {{range $index, $sequence := .ExtractedFrom.EventSequences}}{{if $index}}, {{end}}{{$sequence}}{{end}}</span>{{end}}{{end}}
+</div></article>{{end}}</section>{{end}}
+
+{{if .Patterns}}<section><h2>Patterns</h2>
+{{range .Patterns}}<article class="card"><p class="tags"><span class="tag">{{words .PatternKind}}</span></p>
+<p class="statement">{{.Summary}}</p>
+{{if .Command}}<pre>{{.Command}}</pre>{{end}}{{if .ErrorLine}}<pre class="error">{{.ErrorLine}}</pre>{{end}}
+{{if .Files}}<p class="muted">{{range $index, $file := .Files}}{{if $index}}, {{end}}{{$file}}{{end}}</p>{{end}}</article>{{end}}</section>{{end}}
+
+<section><h2>Sessions</h2>
+{{if .Sessions}}<div class="scroll"><table><thead><tr><th>Started</th><th>Agent</th><th>State</th><th>Last activity</th><th class="number">Events</th><th>Branch</th></tr></thead><tbody>
+{{$project := .}}{{range .Sessions}}<tr>
+<td><a class="strong" href="{{$.Base}}/project/{{$project.ProjectID}}/session/{{.SessionID}}">{{when .StartedAt}}</a></td>
+<td>{{.PrincipalAlias}}</td><td><span class="state {{.State}}">{{.State}}</span></td>
+<td><time datetime="{{iso .LastEventAt}}" title="{{when .LastEventAt}}">{{ago .LastEventAt}}</time></td>
+<td class="number">{{.EventCount}}</td><td>{{.SourceBranch}}</td></tr>{{end}}</tbody></table></div>
+{{if .MoreSessions}}<p class="muted">Showing the 100 most recent sessions.</p>{{end}}
+{{else}}<p>No sessions recorded yet.</p>{{end}}</section>
+{{if not .Proposals}}<p class="muted">No proposals are waiting for review.</p>{{end}}
+{{if not .Patterns}}<p class="muted">No patterns found in the last 30 days.</p>{{end}}
+{{end}}{{end}}
+
+{{if eq .Page "session"}}{{with .Session}}
+<p class="crumbs"><a href="{{$.Base}}/">Projects</a> / <a href="{{$.Base}}/project/{{$.Project.ProjectID}}">{{$.Project.Title}}</a></p>
+<h1>Session of {{when .Session.StartedAt}}</h1>
+<p class="muted">{{.Session.PrincipalAlias}} · <span class="state {{.Session.State}}">{{.Session.State}}</span> · {{.Session.EventCount}} events{{if .Session.SourceBranch}} · {{.Session.SourceBranch}}{{end}}{{if .Session.SourceCommit}} at {{short .Session.SourceCommit}}{{end}} · last activity {{ago .Session.LastEventAt}}</p>
+<p class="switch">{{if .Brief}}<a href="?">Show every step</a>{{if .Hidden}} <span class="muted">({{.Hidden}} reads and searches hidden on this page)</span>{{end}}{{else}}<a href="?view=brief">Hide reads and searches</a>{{end}}{{if not .FirstPage}} · <a href="?{{if .Brief}}view=brief{{end}}">Back to the start</a>{{end}}</p>
+<ol class="steps">{{range .Events}}
+<li class="step {{.Kind}}"><div class="when"><time datetime="{{iso .OccurredAt}}" title="{{when .OccurredAt}}">{{clock .OccurredAt}}</time><span>{{.Sequence}}</span></div>
+<div class="what"><p class="label">{{.Label}}{{if eq .Kind "failed"}} failed{{end}}{{if .Extra}} <span class="muted">{{.Extra}}</span>{{end}}</p>
+{{if .Text}}<div class="text">{{.Text}}</div>{{end}}
+{{if .Output}}<pre class="error">{{.Output}}</pre>{{else if .ErrorLine}}<pre class="error">{{.ErrorLine}}</pre>{{end}}</div></li>{{else}}<li class="muted">No steps to show on this page.</li>{{end}}</ol>
+{{if .Next}}<p><a class="button" href="{{.Next}}">Next steps</a></p>{{end}}
+{{end}}{{end}}
+
+{{if eq .Page "health"}}
+<h1>Health</h1>
+{{with .Status}}<section><h2>Recording</h2><dl>
+<dt>State</dt><dd>{{if .Paused}}Paused. Run <code>pgengram unpause</code> to record again.{{else}}Recording{{end}}</dd>
+<dt>Last event recorded</dt><dd>{{with .LastRecordedAt}}{{when .}} ({{ago .}}){{else}}none yet{{end}}</dd>
+<dt>Last sent to the database</dt><dd>{{with .LastSentAt}}{{when .}} ({{ago .}}){{else}}never{{end}}</dd>
+<dt>Waiting to be sent</dt><dd>{{.EventsWaiting}}</dd>
+<dt>Sent in total</dt><dd>{{.EventsDelivered}}</dd>
+{{if .EventsRejected}}<dt>Refused by the database</dt><dd>{{.EventsRejected}}</dd>{{end}}
+{{if .EventsDropped}}<dt>Dropped from a full queue</dt><dd>{{.EventsDropped}}</dd>{{end}}
+{{if .ConsecutiveFailures}}<dt>Failed sends in a row</dt><dd>{{.ConsecutiveFailures}} ({{.LastErrorCode}}). Events are kept and sent later.</dd>{{end}}</dl></section>{{end}}
+{{with .Health}}{{range .Agents}}<section><h2>{{.AgentKind}}</h2><ul class="checks">
+{{range .Checks}}<li><span class="dot {{if .Passed}}good{{else}}bad{{end}}"></span><div><span class="strong">{{words .Name}}</span>{{if not .Passed}}: failed{{end}}
+{{if .Detail}}<div class="muted">{{.Detail}}</div>{{end}}{{if .FixSuggestion}}<div>{{.FixSuggestion}}</div>{{end}}</div></li>{{end}}</ul></section>{{end}}
+<section><h2>Left out of recording</h2>{{if or .ExcludedPaths .ExcludedHosts}}<ul>{{range .ExcludedPaths}}<li>Folder <code>{{.}}</code></li>{{end}}{{range .ExcludedHosts}}<li>Git host <code>{{.}}</code></li>{{end}}</ul>
+{{else}}<p>Nothing is excluded. Use <code>pgengram exclude add</code> to leave out a folder or a git host.</p>{{end}}</section>
+<p class="muted">Hook problems are written to <code>{{.CaptureLog}}</code></p>{{end}}
+{{end}}
+</main></body></html>

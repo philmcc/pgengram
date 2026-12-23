@@ -1,0 +1,37 @@
+The quick brown fox jumps over the lazy dog while the build finishes.
+Please enter your password when prompted.
+The token bucket refills once per second and the key idea is simple.
+/Users/developer/Documents/project/internal/capture/redact/testdata/harmless.txt
+internal/capture/fingerprint/fingerprint_test.go
+src/components/UserProfileCard/UserProfileCardHeader/UserProfileCardHeaderAvatar.tsx
+request id 3f2b8c1e-7a4d-4e9b-9c6f-1d2e3a4b5c6d completed
+git show 9fceb02d0ae598e95dc970b74767f19372d61af8
+commit 4b825dc was reverted
+sha256 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae  archive.tar.gz
+md5 5d41402abc4b2a76b9719d911017c592
+github.com/philmcc/pgengram/internal/capture/redact
+require golang.org/x/tools v0.30.0 // indirect
+go test -race -count=1 ./internal/capture/redact/ ./internal/capture/fingerprint/
+PASSWORD=
+password:
+DEBUG_TOKEN=true
+USE_SECRET=false
+KEY_COUNT=12345
+export GITHUB_TOKEN=$GITHUB_TOKEN
+API_KEY=${API_KEY}
+curl -H "X-Api-Key: $SERVICE_API_KEY" https://api.example.com/v1/items
+mysql -p hunter2 -u root
+TestNoSyntheticSecretValueSurvivesRedaction
+func BenchmarkTextOnTenKilobytes(benchmark *testing.B) {
+test_authenticate_user_with_valid_credentials_returns_user_object
+https://example.com/docs/getting-started?page=2
+postgres://localhost:5432/engram
+mail developer@example.com about the release
+if token == "" {
+max_retries: 5
+--- FAIL: TestParseConfigurationRejectsUnknownFields (0.00s)
+node_modules/.pnpm/@typescript-eslint+parser@8.1.0/node_modules/@typescript-eslint/parser/dist/index.js
+github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
+func TestLeaveHandoverInOneCallOpensCaseWithNextStepAndRuledOutExplanation(t *testing.T) {
+for _, tokenPrefix := range knownTokenPrefixes {
+MAXIMUM_FAILURE_OUTPUT_CHARACTERS_PER_RECORDED_EVENT
