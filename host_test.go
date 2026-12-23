@@ -2,11 +2,14 @@ package pgengram_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/philmcc/pgengram/internal/testpg"
@@ -257,4 +260,532 @@ func TestInstallRefusesAHostRoleWithUnsafeAttributes(t *testing.T) {
 			t.Errorf("%s: want a refusal, got %v", attribute, err)
 		}
 	}
+}
+
+// rowQuerier is a pool, a connection or a transaction.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+type fields map[string]any
+
+// hostCall calls engram_host.call and returns the result, decoded and as text.
+func hostCall(ctx context.Context, caller rowQuerier, workspaceKey, principalKey, operation string, input fields) (result fields, resultText string, err error) {
+	encodedInput, err := json.Marshal(input)
+	if err != nil {
+		return nil, "", err
+	}
+	if err = caller.QueryRow(ctx, `SELECT engram_host.call($1::text, $2::text, $3::text, $4::text::jsonb)::text`,
+		workspaceKey, principalKey, operation, string(encodedInput)).Scan(&resultText); err != nil {
+		return nil, "", err
+	}
+	return result, resultText, json.Unmarshal([]byte(resultText), &result)
+}
+
+func mustHostCall(t testing.TB, ctx context.Context, caller rowQuerier, workspaceKey, principalKey, operation string, input fields) (fields, string) {
+	t.Helper()
+	result, resultText, err := hostCall(ctx, caller, workspaceKey, principalKey, operation, input)
+	if err != nil {
+		t.Fatalf("%s for %s in %s: %v", operation, principalKey, workspaceKey, err)
+	}
+	return result, resultText
+}
+
+// newHostDatabase returns a database, a host login and one workspace per key.
+func newHostDatabase(t testing.TB, ctx context.Context, workspaceKeys ...string) (*testpg.Deployment, *pgxpool.Pool) {
+	t.Helper()
+	deployment := testpg.NewMigratedDatabase(t, testpg.Clusters(t, 1)[0])
+	hostPool := deployment.MustHostLogin(t)
+	for _, key := range workspaceKeys {
+		if _, err := ensureWorkspace(ctx, hostPool, key, "Team"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return deployment, hostPool
+}
+
+// mustAdminExec runs statements as the cluster administrator.
+func mustAdminExec(t testing.TB, ctx context.Context, deployment *testpg.Deployment, statements ...string) {
+	t.Helper()
+	for _, statement := range statements {
+		if _, err := deployment.AdminPool.Exec(ctx, statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+}
+
+// mustJoinRuntime lets the pool's login call the functions of a device login,
+// without mapping it to a project.
+func mustJoinRuntime(t testing.TB, ctx context.Context, deployment *testpg.Deployment, pool *pgxpool.Pool) {
+	t.Helper()
+	mustAdminExec(t, ctx, deployment, "GRANT pgengram_runtime TO "+pgx.Identifier{pool.Config().ConnConfig.User}.Sanitize())
+}
+
+// mustBegin starts a transaction that is rolled back at cleanup.
+func mustBegin(t testing.TB, ctx context.Context, pool *pgxpool.Pool) pgx.Tx {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	return tx
+}
+
+// inSavepoint runs one statement in a savepoint, so an error leaves tx usable.
+func inSavepoint(ctx context.Context, tx pgx.Tx, statement string, args ...any) error {
+	return pgx.BeginFunc(ctx, tx, func(savepoint pgx.Tx) error {
+		_, err := savepoint.Exec(ctx, statement, args...)
+		return err
+	})
+}
+
+// directGetCase calls engram.get_case itself, naming the workspace's real
+// deployment and project, so that only the missing scope can refuse it.
+func directGetCase(t testing.TB, ctx context.Context, deployment *testpg.Deployment, tx pgx.Tx, workspaceKey, caseID string) error {
+	t.Helper()
+	var deploymentID, projectID string
+	if err := deployment.AdminPool.QueryRow(ctx, `SELECT (SELECT deployment_id FROM engram.deployment)::text, project_id::text
+		FROM engram.host_workspace WHERE workspace_key = $1`, workspaceKey).Scan(&deploymentID, &projectID); err != nil {
+		t.Fatal(err)
+	}
+	return inSavepoint(ctx, tx, `SELECT engram.get_case($1::uuid, $2::uuid, jsonb_build_object('case_id', $3::text))`, deploymentID, projectID, caseID)
+}
+
+func TestHostCallsForTwoWorkspacesAndTwoPeopleStaySeparate(t *testing.T) {
+	ctx := testContext(t)
+	_, hostPool := newHostDatabase(t, ctx, "team-1", "team-2")
+	type side struct{ workspaceKey, personKey, canary, caseID, claimID, evidenceID string }
+	sides := []*side{
+		{workspaceKey: "team-1", personKey: "ann", canary: canary("one")},
+		{workspaceKey: "team-2", personKey: "bob", canary: canary("two")},
+	}
+	// Both sides share one transaction, as in a host application's batch.
+	tx := mustBegin(t, ctx, hostPool)
+	for _, own := range sides {
+		subject := fields{"kind": "repo", "key": own.canary}
+		opened, _ := mustHostCall(t, ctx, tx, own.workspaceKey, own.personKey, "open_case",
+			fields{"request_id": newRequestID(), "title": "Same title " + own.canary, "subject": subject})
+		own.caseID = opened["case_id"].(string)
+		mustHostCall(t, ctx, tx, own.workspaceKey, own.personKey, "checkpoint", fields{"request_id": newRequestID(), "case_id": own.caseID,
+			"expected_revision": 1, "event": fields{"kind": "observation", "summary": "Saw " + own.canary}})
+		recorded, _ := mustHostCall(t, ctx, tx, own.workspaceKey, own.personKey, "record_claim", fields{"request_id": newRequestID(),
+			"subject": subject, "predicate": "is", "kind": "fact", "summary": "Claim " + own.canary, "case_id": own.caseID,
+			"evidence": []fields{{"source_type": "report", "external_ref": own.canary}}})
+		own.claimID = recorded["claim_id"].(string)
+		mustHostCall(t, ctx, tx, own.workspaceKey, own.personKey, "revise_claim", fields{"request_id": newRequestID(),
+			"claim_id": own.claimID, "expected_revision": 1, "reason": "Again " + own.canary})
+		history, _ := mustHostCall(t, ctx, tx, own.workspaceKey, own.personKey, "get_timeline", fields{"claim_id": own.claimID})
+		first := history["entries"].([]any)[0].(map[string]any)["claim"].(map[string]any)
+		own.evidenceID = first["evidence"].([]any)[0].(map[string]any)["evidence_id"].(string)
+	}
+
+	// Enough rounds for every cached plan inside the functions to be reused.
+	for range 8 {
+		for index, own := range sides {
+			foreign := sides[1-index]
+			for operation, input := range map[string]fields{"get_case": {"case_id": own.caseID}, "get_timeline": {}} {
+				_, output := mustHostCall(t, ctx, tx, own.workspaceKey, own.personKey, operation, input)
+				if !strings.Contains(output, own.canary) || !strings.Contains(output, own.personKey) {
+					t.Errorf("%s in %s must return its own records: %s", operation, own.workspaceKey, output)
+				}
+				for _, secret := range []string{foreign.canary, foreign.personKey, foreign.caseID, foreign.claimID, foreign.evidenceID} {
+					if strings.Contains(output, secret) {
+						t.Errorf("%s in %s returned %q of the other workspace: %s", operation, own.workspaceKey, secret, output)
+					}
+				}
+			}
+		}
+	}
+
+	// A foreign id is refused exactly as an id that never existed.
+	refusal := func(own *side, operation string, input fields) pgconn.PgError {
+		t.Helper()
+		var refused *pgconn.PgError
+		err := pgx.BeginFunc(ctx, tx, func(savepoint pgx.Tx) error {
+			_, _, err := hostCall(ctx, savepoint, own.workspaceKey, own.personKey, operation, input)
+			return err
+		})
+		if !errors.As(err, &refused) || refused.Code != "PE004" {
+			t.Fatalf("%s in %s with an id it does not own: want PE004, got %v", operation, own.workspaceKey, err)
+		}
+		return *refused
+	}
+	for index, own := range sides {
+		foreign := sides[1-index]
+		for name, attempt := range map[string]struct {
+			operation, foreignID string
+			input                func(id string) fields
+		}{
+			"case read":     {"get_case", foreign.caseID, func(id string) fields { return fields{"case_id": id} }},
+			"case history":  {"get_timeline", foreign.caseID, func(id string) fields { return fields{"case_id": id} }},
+			"claim history": {"get_timeline", foreign.claimID, func(id string) fields { return fields{"claim_id": id} }},
+			"checkpoint": {"checkpoint", foreign.caseID, func(id string) fields {
+				return fields{"request_id": newRequestID(), "case_id": id, "expected_revision": 2, "event": fields{"kind": "note", "summary": "x"}}
+			}},
+			"claim revision": {"revise_claim", foreign.claimID, func(id string) fields {
+				return fields{"request_id": newRequestID(), "claim_id": id, "expected_revision": 2, "reason": "x"}
+			}},
+			"claim in a case": {"record_claim", foreign.caseID, func(id string) fields {
+				return fields{"request_id": newRequestID(), "subject": fields{"kind": "k", "key": "k"}, "predicate": "is", "kind": "fact", "summary": "x", "case_id": id}
+			}},
+			"claim on evidence": {"record_claim", foreign.evidenceID, func(id string) fields {
+				return fields{"request_id": newRequestID(), "subject": fields{"kind": "k", "key": "k"}, "predicate": "is", "kind": "fact", "summary": "x", "evidence": []string{id}}
+			}},
+		} {
+			// PostgreSQL words the context of a session's first refusal differently,
+			// whatever the id, so both compared refusals follow another one.
+			refusal(own, attempt.operation, attempt.input(newRequestID()))
+			withForeignID := refusal(own, attempt.operation, attempt.input(attempt.foreignID))
+			withRandomID := refusal(own, attempt.operation, attempt.input(newRequestID()))
+			if withForeignID != withRandomID {
+				t.Errorf("%s in %s tells a foreign id from a random one:\n%+v\n%+v", name, own.workspaceKey, withForeignID, withRandomID)
+			}
+		}
+		// The other workspace's person is a new person here, and sees this workspace only.
+		_, output := mustHostCall(t, ctx, tx, own.workspaceKey, foreign.personKey, "get_timeline", fields{})
+		if !strings.Contains(output, own.canary) || strings.Contains(output, foreign.canary) {
+			t.Errorf("%s in %s must see that workspace only: %s", foreign.personKey, own.workspaceKey, output)
+		}
+	}
+	if err := inSavepoint(ctx, tx, `SELECT engram_host.call('team-3', 'ann', 'get_timeline', '{}')`); !isSQLState(err, "PE004") {
+		t.Errorf("unknown workspace key: want PE004, got %v", err)
+	}
+}
+
+func TestHostCallRecordsTheStatedPersonAsActor(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	// Two keys that differ only past the length of a displayed name.
+	longKey := strings.Repeat("é", 399)
+	personA, personB := longKey+"a", longKey+"b"
+
+	opened, _ := mustHostCall(t, ctx, hostPool, "team", personA, "open_case", fields{"request_id": newRequestID(), "title": "Shared case"})
+	caseID := opened["case_id"].(string)
+	mustHostCall(t, ctx, hostPool, "team", personB, "checkpoint", fields{"request_id": newRequestID(), "case_id": caseID,
+		"expected_revision": 1, "event": fields{"kind": "note", "summary": "From B"}})
+	mustHostCall(t, ctx, hostPool, "team", "carol", "checkpoint", fields{"request_id": newRequestID(), "case_id": caseID,
+		"expected_revision": 2, "event": fields{"kind": "note", "summary": "From C"}})
+
+	read, output := mustHostCall(t, ctx, hostPool, "team", personA, "get_case", fields{"case_id": caseID})
+	events := read["events"].([]any)
+	if len(events) != 3 {
+		t.Fatalf("want 3 events: %s", output)
+	}
+	actors := make([]string, len(events))
+	for index, event := range events {
+		actors[index] = event.(map[string]any)["actor"].(string)
+	}
+	if actors[0] == actors[1] || actors[2] != "carol" || read["case"].(map[string]any)["owner"] != actors[0] {
+		t.Errorf("each event must name its own person, got %q", actors)
+	}
+	for sequence, personKey := range []string{personA, personB, "carol"} {
+		if matching := adminCount(t, ctx, deployment, `
+			SELECT count(*) FROM engram.case_event ce JOIN engram.host_principal hp ON hp.principal_id = ce.actor_principal_id
+			  JOIN engram.principal pn ON pn.principal_id = ce.actor_principal_id
+			 WHERE ce.case_id = $1::uuid AND ce.seq = $2 AND hp.principal_key = $3 AND pn.principal_alias = $4`,
+			caseID, sequence+1, personKey, actors[sequence]); matching != 1 {
+			t.Errorf("event %d is not recorded for its person", sequence+1)
+		}
+	}
+	if people := adminCount(t, ctx, deployment, `SELECT count(*) FROM engram.principal`); people != 3 {
+		t.Errorf("want 3 people, each created once, got %d", people)
+	}
+	for _, key := range []string{"", strings.Repeat("k", 401)} {
+		if _, _, err := hostCall(ctx, hostPool, "team", key, "get_timeline", fields{}); !isSQLState(err, "PE006") {
+			t.Errorf("person key of %d characters: want PE006, got %v", len(key), err)
+		}
+	}
+	// A person whose grant was revoked is refused, not created again.
+	mustAdminExec(t, ctx, deployment, `UPDATE engram.grant_entry SET revoked_at = now()
+		WHERE principal_id = (SELECT principal_id FROM engram.host_principal WHERE principal_key = 'carol')`)
+	if _, _, err := hostCall(ctx, hostPool, "team", "carol", "get_timeline", fields{}); !isSQLState(err, "PE001") {
+		t.Errorf("a revoked person: want PE001, got %v", err)
+	}
+}
+
+func TestConcurrentFirstCallsCreateOnePerson(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	// The first transaction has created the person and is still open while the second calls.
+	first := mustBegin(t, ctx, hostPool)
+	mustHostCall(t, ctx, first, "team", "ann", "open_case", fields{"request_id": newRequestID(), "title": "First"})
+	secondDone := make(chan error, 1)
+	go func() {
+		_, _, err := hostCall(ctx, hostPool, "team", "ann", "open_case", fields{"request_id": newRequestID(), "title": "Second"})
+		secondDone <- err
+	}()
+	for adminCount(t, ctx, deployment, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
+		select {
+		case err := <-secondDone:
+			t.Fatalf("the second call must wait for the first, got %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		default:
+		}
+	}
+	if err := first.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	if owners := adminCount(t, ctx, deployment, `SELECT count(DISTINCT owner_principal_id) FROM engram.work_case`); owners != 1 {
+		t.Errorf("want one person for both cases, got %d", owners)
+	}
+	if people := adminCount(t, ctx, deployment, `SELECT count(*) FROM engram.principal`); people != 1 {
+		t.Errorf("want one person, got %d", people)
+	}
+}
+
+func TestScopeCannotBeForged(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	opened, _ := mustHostCall(t, ctx, hostPool, "team", "ann", "open_case", fields{"request_id": newRequestID(), "title": "Case"})
+	caseID := opened["case_id"].(string)
+	runtimePool := deployment.MustPlainLogin(t)
+	mustJoinRuntime(t, ctx, deployment, runtimePool)
+
+	var workspaceID, projectID, deviceID, principalID string
+	if err := deployment.AdminPool.QueryRow(ctx, `
+		SELECT hw.workspace_id::text, hw.project_id::text, hw.device_id::text, hp.principal_id::text
+		  FROM engram.host_workspace hw JOIN engram.host_principal hp ON hp.workspace_id = hw.workspace_id`).Scan(&workspaceID, &projectID, &deviceID, &principalID); err != nil {
+		t.Fatal(err)
+	}
+	tx := mustBegin(t, ctx, runtimePool)
+	for setting, value := range map[string]string{
+		"engram.pinned_project": projectID, "engram.cross_project_read": "on", "engram.host_scope": projectID,
+		"engram.host_workspace": "team", "engram.host_workspace_id": workspaceID, "engram.host_project_id": projectID,
+		"engram.host_principal": "ann", "engram.host_principal_id": principalID, "engram.host_device_id": deviceID,
+	} {
+		if err := inSavepoint(ctx, tx, `SELECT set_config($1, $2, true)`, setting, value); err != nil {
+			t.Fatal(err)
+		}
+		if err := directGetCase(t, ctx, deployment, tx, "team", caseID); !isSQLState(err, "PE001") {
+			t.Errorf("after setting %s: want PE001, got %v", setting, err)
+		}
+	}
+	if err := inSavepoint(ctx, tx, `INSERT INTO engram.host_scope (backend_pid, server_started_at, transaction_id, workspace_id, project_id, principal_id, device_id)
+		VALUES (pg_backend_pid(), pg_postmaster_start_time(), pg_current_xact_id(), $1::uuid, $2::uuid, $3::uuid, $4::uuid)`,
+		workspaceID, projectID, principalID, deviceID); !isSQLState(err, "42501") {
+		t.Errorf("inserting a scope: want 42501, got %v", err)
+	}
+}
+
+func TestOnlyTheHostCallCanWriteAScope(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	runtimePool := deployment.MustPlainLogin(t)
+	mustJoinRuntime(t, ctx, deployment, runtimePool)
+	executor := mustBegin(t, ctx, deployment.AdminPool)
+	if _, err := executor.Exec(ctx, `SET LOCAL ROLE pgengram_exec`); err != nil {
+		t.Fatal(err)
+	}
+	for writer, tx := range map[string]pgx.Tx{
+		"runtime login": mustBegin(t, ctx, runtimePool), "host login": mustBegin(t, ctx, hostPool), "pgengram_exec": executor,
+	} {
+		for _, statement := range []string{
+			`INSERT INTO engram.host_scope (backend_pid, server_started_at, transaction_id, workspace_id, project_id, principal_id, device_id)
+			 VALUES (1, now(), pg_current_xact_id(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid())`,
+			`UPDATE engram.host_scope SET backend_pid = 1`,
+			`DELETE FROM engram.host_scope`,
+			`TRUNCATE engram.host_scope`,
+			`SELECT engram._host_principal(gen_random_uuid(), gen_random_uuid(), 'ann')`,
+		} {
+			if err := inSavepoint(ctx, tx, statement); !isSQLState(err, "42501") {
+				t.Errorf("%s as %s: want 42501, got %v", statement, writer, err)
+			}
+		}
+	}
+}
+
+func TestScopeIsGoneAfterEveryHostCall(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	mustJoinRuntime(t, ctx, deployment, hostPool)
+	// Owned by the superuser, so it counts this transaction's rows whatever the policies say.
+	mustAdminExec(t, ctx, deployment, `CREATE FUNCTION public.scope_rows() RETURNS bigint LANGUAGE sql VOLATILE SECURITY DEFINER AS 'SELECT count(*) FROM engram.host_scope'`)
+	opened, _ := mustHostCall(t, ctx, hostPool, "team", "ann", "open_case", fields{"request_id": newRequestID(), "title": "Case"})
+	caseID := opened["case_id"].(string)
+
+	// One transaction throughout: its end would hide a row left behind.
+	tx := mustBegin(t, ctx, hostPool)
+	assertNoScope := func(after string) {
+		t.Helper()
+		var rows int
+		if err := tx.QueryRow(ctx, `SELECT public.scope_rows()`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if rows != 0 {
+			t.Errorf("after %s: %d scope rows left", after, rows)
+		}
+		var pinnedProject string
+		if err := tx.QueryRow(ctx, `SELECT coalesce(current_setting('engram.pinned_project', true), '')`).Scan(&pinnedProject); err != nil || pinnedProject != "" {
+			t.Errorf("after %s: the workspace's project id is still readable: %q err=%v", after, pinnedProject, err)
+		}
+		if err := directGetCase(t, ctx, deployment, tx, "team", caseID); !isSQLState(err, "PE001") {
+			t.Errorf("after %s: a direct call wants PE001, got %v", after, err)
+		}
+	}
+	mustHostCall(t, ctx, tx, "team", "ann", "get_case", fields{"case_id": caseID})
+	assertNoScope("a read")
+	mustHostCall(t, ctx, tx, "team", "bob", "open_case", fields{"request_id": newRequestID(), "title": "Another"})
+	assertNoScope("a write")
+
+	if err := inSavepoint(ctx, tx, `SELECT engram_host.call('team', 'ann', 'get_case', '{"unknown": 1}')`); !isSQLState(err, "PE006") {
+		t.Fatalf("want PE006, got %v", err)
+	}
+	assertNoScope("PE006 in a savepoint")
+	if _, err := tx.Exec(ctx, `DO $$ BEGIN PERFORM engram_host.call('team', 'ann', 'get_case', '{"unknown": 1}'); EXCEPTION WHEN SQLSTATE 'PE006' THEN NULL; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	assertNoScope("PE006 in an exception block")
+
+	// Hold the case, so the call is cancelled in the middle of its operation.
+	holder := mustBegin(t, ctx, deployment.AdminPool)
+	if _, err := holder.Exec(ctx, `SELECT 1 FROM engram.work_case WHERE case_id = $1::uuid FOR UPDATE`, caseID); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := pgx.BeginFunc(ctx, tx, func(savepoint pgx.Tx) error {
+		if _, err := savepoint.Exec(ctx, `SET LOCAL statement_timeout = '300ms'`); err != nil {
+			return err
+		}
+		_, _, err := hostCall(ctx, savepoint, "team", "ann", "checkpoint", fields{"request_id": newRequestID(), "case_id": caseID,
+			"expected_revision": 1, "event": fields{"kind": "note", "summary": "x"}})
+		return err
+	})
+	if !isSQLState(cancelled, "57014") {
+		t.Fatalf("want 57014, got %v", cancelled)
+	}
+	assertNoScope("a cancelled statement")
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rows := adminCount(t, ctx, deployment, `SELECT count(*) FROM engram.host_scope`); rows != 0 {
+		t.Errorf("%d scope rows committed", rows)
+	}
+}
+
+// A row that matches this backend, transaction and server is a scope; the same
+// row with any one of the three changed is not.
+func testScopeRow(t *testing.T, expression string, wantSQLState string) {
+	t.Helper()
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	opened, _ := mustHostCall(t, ctx, hostPool, "team", "ann", "open_case", fields{"request_id": newRequestID(), "title": "Case"})
+	runtimePool := deployment.MustPlainLogin(t)
+	mustJoinRuntime(t, ctx, deployment, runtimePool)
+	// Owned by the superuser, it writes into the transaction that then makes the check.
+	mustAdminExec(t, ctx, deployment, `
+		CREATE FUNCTION public.leave_scope_row() RETURNS void LANGUAGE sql VOLATILE SECURITY DEFINER AS $$
+		  INSERT INTO engram.host_scope (backend_pid, transaction_id, server_started_at, workspace_id, project_id, principal_id, device_id)
+		  SELECT `+expression+`, hw.workspace_id, hw.project_id, hp.principal_id, hw.device_id
+		    FROM engram.host_workspace hw JOIN engram.host_principal hp ON hp.workspace_id = hw.workspace_id $$`)
+	tx := mustBegin(t, ctx, runtimePool)
+	if _, err := tx.Exec(ctx, `SELECT public.leave_scope_row()`); err != nil {
+		t.Fatal(err)
+	}
+	err := directGetCase(t, ctx, deployment, tx, "team", opened["case_id"].(string))
+	if wantSQLState == "" && err != nil {
+		t.Errorf("a row matching on all three must be a scope, or the other tests prove nothing: %v", err)
+	}
+	if wantSQLState != "" && !isSQLState(err, wantSQLState) {
+		t.Errorf("want %s, got %v", wantSQLState, err)
+	}
+}
+
+func TestAScopeRowOfThisTransactionMatches(t *testing.T) {
+	testScopeRow(t, `pg_backend_pid(), pg_current_xact_id(), pg_postmaster_start_time()`, "")
+}
+
+func TestALeftoverScopeRowFromAnotherServerDoesNotMatch(t *testing.T) {
+	testScopeRow(t, `pg_backend_pid(), pg_current_xact_id(), pg_postmaster_start_time() - interval '1 microsecond'`, "PE001")
+}
+
+func TestALeftoverScopeRowFromAnOlderTransactionDoesNotMatch(t *testing.T) {
+	testScopeRow(t, `pg_backend_pid(), (pg_current_xact_id()::text::bigint - 1)::text::xid8, pg_postmaster_start_time()`, "PE001")
+}
+
+func TestAScopeRowOfAnotherBackendDoesNotMatch(t *testing.T) {
+	testScopeRow(t, `pg_backend_pid() + 1, pg_current_xact_id(), pg_postmaster_start_time()`, "PE001")
+}
+
+func TestHostCallRefusesUnknownOperations(t *testing.T) {
+	ctx := testContext(t)
+	_, hostPool := newHostDatabase(t, ctx, "team")
+	for _, operation := range []string{"erase", "record_events", "", "open_case; drop", "OPEN_CASE", "engram.open_case", "whoami"} {
+		if _, _, err := hostCall(ctx, hostPool, "team", "ann", operation, fields{}); !isSQLState(err, "PE006") {
+			t.Errorf("operation %q: want PE006, got %v", operation, err)
+		}
+	}
+	for _, arguments := range []string{`'team', 'ann', NULL, '{}'`, `'team', NULL, 'get_timeline', '{}'`, `'team', 'ann', 'get_timeline', NULL`} {
+		if _, err := hostPool.Exec(ctx, `SELECT engram_host.call(`+arguments+`)`); !isSQLState(err, "PE006") {
+			t.Errorf("call(%s): want PE006, got %v", arguments, err)
+		}
+	}
+}
+
+func TestHostStaleRevisionAndRepeatedRequest(t *testing.T) {
+	ctx := testContext(t)
+	_, hostPool := newHostDatabase(t, ctx, "team")
+	openInput := fields{"request_id": newRequestID(), "title": "Case"}
+	opened, _ := mustHostCall(t, ctx, hostPool, "team", "ann", "open_case", openInput)
+	repeated, _ := mustHostCall(t, ctx, hostPool, "team", "ann", "open_case", openInput)
+	if repeated["case_id"] != opened["case_id"] || repeated["replayed"] != true || opened["replayed"] != false {
+		t.Errorf("a repeated request must return the first result: %v then %v", opened, repeated)
+	}
+	// A request id belongs to one person: another person's is not a repeat.
+	if other, _ := mustHostCall(t, ctx, hostPool, "team", "bob", "open_case", openInput); other["case_id"] == opened["case_id"] {
+		t.Error("another person's request with the same id returned the first person's result")
+	}
+	checkpoint := func() error {
+		_, _, err := hostCall(ctx, hostPool, "team", "bob", "checkpoint", fields{"request_id": newRequestID(), "case_id": opened["case_id"],
+			"expected_revision": 1, "event": fields{"kind": "note", "summary": "x"}})
+		return err
+	}
+	if err := checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	var conflict *pgconn.PgError
+	if err := checkpoint(); !errors.As(err, &conflict) || conflict.Code != "PE005" || conflict.Detail != `{"current_revision": 2}` {
+		t.Errorf("want PE005 with current_revision 2, got %v (%+v)", err, conflict)
+	}
+}
+
+func TestUnprivilegedLoginReachesHostCallsOnlyThroughAWrapper(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	plainPool := deployment.MustPlainLogin(t)
+	plainLogin := plainPool.Config().ConnConfig.User
+	// The host application's own function decides who the caller is.
+	mustAdminExec(t, ctx, deployment, "CREATE SCHEMA app AUTHORIZATION "+hostPool.Config().ConnConfig.User, "GRANT USAGE ON SCHEMA app TO PUBLIC")
+	if _, err := hostPool.Exec(ctx, `
+		CREATE FUNCTION app.memory(p_operation text, p_input jsonb) RETURNS jsonb
+		LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+		AS $$ SELECT engram_host.call('team', 'person ' || session_user, p_operation, p_input) $$`); err != nil {
+		t.Fatal(err)
+	}
+	var caseID, actor string
+	if err := plainPool.QueryRow(ctx, `SELECT app.memory('open_case', jsonb_build_object('request_id', gen_random_uuid(), 'title', 'Case')) ->> 'case_id'`).Scan(&caseID); err != nil {
+		t.Fatalf("through the wrapper: %v", err)
+	}
+	if err := plainPool.QueryRow(ctx, `SELECT app.memory('get_case', jsonb_build_object('case_id', $1::text)) #>> '{events,0,actor}'`, caseID).Scan(&actor); err != nil || actor != "person "+plainLogin {
+		t.Errorf("want the person the wrapper states, got %q err=%v", actor, err)
+	}
+	if _, _, err := hostCall(ctx, plainPool, "team", "ann", "get_case", fields{"case_id": caseID}); !isSQLState(err, "42501") {
+		t.Errorf("a direct call: want 42501, got %v", err)
+	}
+
+	// A login with a project of its own would have two scopes, so it is refused.
+	workspaceID := deployment.MustWorkspace(t, "personal")
+	// ensure_workspace created the deployment, so the test helper does not know its id.
+	if err := deployment.AdminPool.QueryRow(ctx, `SELECT deployment_id::text FROM engram.deployment`).Scan(&deployment.DeploymentID); err != nil {
+		t.Fatal(err)
+	}
+	deviceID := deployment.MustDevice(t, workspaceID, "laptop", true)
+	device := deployment.MustLogin(t, deployment.MustProject(t, workspaceID, "p", "P"), deviceID, "claude-code")
+	if _, err := device.Pool.Exec(ctx, `SELECT app.memory('get_timeline', '{}')`); !isSQLState(err, "PE001") {
+		t.Errorf("a device login through the wrapper: want PE001, got %v", err)
+	}
+	mustOpenCase(t, ctx, clientFor(t, deployment, device), "Its own project still works")
 }

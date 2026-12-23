@@ -1,15 +1,22 @@
 -- pgengram 013: workspaces for a host application.
 --   engram_host.ensure_workspace   find or create the workspace for a key
+--   engram_host.call               one operation on behalf of a stated person
 --
 -- A host application keeps pgengram inside its own database and decides who
 -- its people are. It names a workspace by a key of its own choosing. Its
 -- login is a member of pgengram_host, which can execute the functions in
 -- engram_host and nothing else: it holds no right on any table, on engram or
 -- on engram_admin. The functions run as pgengram_admin, because setting up a
--- workspace is administration. No device or agent login can call them.
+-- workspace or a person is administration. No device or agent login can call
+-- them.
 --
--- pgengram_host is trusted to state which workspace a call is for. Never
--- grant it to a login that a person or an agent uses directly.
+-- pgengram_host is trusted to state which workspace and person a call is for.
+-- Never grant it to a login that a person or an agent uses directly.
+--
+-- The operations themselves are unchanged and still run as pgengram_exec under
+-- the row policies. call states the scope as a row of engram.host_scope, which
+-- only pgengram_admin can write, and the new branch of _active_scope accepts
+-- that row in the transaction that wrote it and nowhere else.
 
 DO $roles$
 DECLARE
@@ -67,6 +74,24 @@ CREATE TABLE engram.host_principal (
 COMMENT ON TABLE engram.host_principal IS 'People of a host application, per workspace: its own key for each and the principal recorded as the actor.';
 COMMENT ON COLUMN engram.host_principal.principal_key IS 'Chosen by the host application. Compared exactly, case and spaces included.';
 
+-- No foreign keys: call takes every value from host_workspace and
+-- host_principal, and the row is gone before the call returns.
+CREATE TABLE engram.host_scope (
+  backend_pid        integer NOT NULL,
+  transaction_id     xid8 NOT NULL,
+  server_started_at  timestamptz NOT NULL,
+  workspace_id       uuid NOT NULL,
+  project_id         uuid NOT NULL,
+  principal_id       uuid NOT NULL,
+  device_id          uuid NOT NULL,
+  PRIMARY KEY (backend_pid, transaction_id, server_started_at)
+);
+COMMENT ON TABLE engram.host_scope IS 'The scope of a host application''s call while it runs. engram_host.call writes the row and deletes it before returning, so no committed row is ever expected. Three conditions together tie a row to one transaction: transaction_id is a 64-bit id that a server never gives out twice; server_started_at rejects a row that a restore or a restart carried to where the same id could be given out again; backend_pid keeps the row to the session that wrote it. All three must match.';
+COMMENT ON COLUMN engram.host_scope.transaction_id IS 'The top-level transaction, also when the call runs inside a savepoint.';
+COMMENT ON COLUMN engram.host_scope.server_started_at IS 'pg_postmaster_start_time(). The start time of the session would be hidden from pgengram_exec, which reads this row.';
+
+ALTER TABLE engram.host_scope      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE engram.host_scope      FORCE ROW LEVEL SECURITY;
 ALTER TABLE engram.host_workspace  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE engram.host_workspace  FORCE ROW LEVEL SECURITY;
 ALTER TABLE engram.host_principal  ENABLE ROW LEVEL SECURITY;
@@ -75,7 +100,123 @@ GRANT SELECT, INSERT, UPDATE ON engram.host_workspace, engram.host_principal TO 
 CREATE POLICY admin_all ON engram.host_workspace TO pgengram_admin, pgengram_owner USING (true) WITH CHECK (true);
 CREATE POLICY admin_all ON engram.host_principal TO pgengram_admin, pgengram_owner USING (true) WITH CHECK (true);
 
+-- The executor reads its own transaction's row and can never write one.
+GRANT SELECT, INSERT, DELETE ON engram.host_scope TO pgengram_admin;
+GRANT SELECT ON engram.host_scope TO pgengram_exec;
+CREATE POLICY admin_all ON engram.host_scope TO pgengram_admin, pgengram_owner USING (true) WITH CHECK (true);
+CREATE POLICY exec_read ON engram.host_scope FOR SELECT TO pgengram_exec
+  USING (backend_pid = pg_catalog.pg_backend_pid()
+         AND transaction_id = pg_catalog.pg_current_xact_id_if_assigned()
+         AND server_started_at = pg_catalog.pg_postmaster_start_time());
+
+-- The identity tables, as 001 opens them to a device login. The policy above
+-- leaves these subqueries the row of the running call, or none.
+CREATE POLICY exec_read_host ON engram.deployment FOR SELECT TO pgengram_exec
+  USING (EXISTS (SELECT 1 FROM engram.host_scope));
+CREATE POLICY exec_read_host ON engram.workspace FOR SELECT TO pgengram_exec
+  USING (workspace_id IN (SELECT hs.workspace_id FROM engram.host_scope hs));
+CREATE POLICY exec_read_host ON engram.principal FOR SELECT TO pgengram_exec
+  USING (workspace_id IN (SELECT hs.workspace_id FROM engram.host_scope hs));
+CREATE POLICY exec_read_host ON engram.device FOR SELECT TO pgengram_exec
+  USING ((workspace_id, device_id) IN (SELECT hs.workspace_id, hs.device_id FROM engram.host_scope hs));
+CREATE POLICY exec_read_host ON engram.grant_entry FOR SELECT TO pgengram_exec
+  USING ((workspace_id, project_id, principal_id) IN
+         (SELECT hs.workspace_id, hs.project_id, hs.principal_id FROM engram.host_scope hs));
+CREATE POLICY exec_read_host ON engram.personal_share FOR SELECT TO pgengram_exec
+  USING ((workspace_id, recipient_project_id) IN (SELECT hs.workspace_id, hs.project_id FROM engram.host_scope hs));
+CREATE POLICY exec_read_host ON engram.project FOR SELECT TO pgengram_exec
+  USING ((workspace_id, project_id) IN (SELECT hs.workspace_id, hs.project_id FROM engram.host_scope hs));
+
+-- As in 010, with the branch for a host application added.
+CREATE OR REPLACE FUNCTION engram._active_scope()
+RETURNS TABLE (workspace_id uuid, project_id uuid, principal_id uuid, device_id uuid,
+               capabilities text[], allows_borrowed_reads boolean, workspace_policy text)
+LANGUAGE plpgsql STABLE SET search_path = pg_catalog, engram, pg_temp AS $$
+#variable_conflict use_column
+BEGIN
+  -- PL/pgSQL keeps the plan of each query for the session. The SQL version
+  -- was planned again on every call, and row policies call it many times.
+  RETURN QUERY
+  SELECT dl.workspace_id, dl.project_id, dl.principal_id, dl.device_id,
+         ge.capabilities, dv.allows_borrowed_reads, ws.workspace_policy
+    FROM engram.device_login dl
+    JOIN engram.device dv ON dv.workspace_id = dl.workspace_id AND dv.device_id = dl.device_id
+    JOIN engram.grant_entry ge ON ge.workspace_id = dl.workspace_id AND ge.project_id = dl.project_id
+                              AND ge.principal_id = dl.principal_id
+    JOIN engram.workspace ws ON ws.workspace_id = dl.workspace_id
+   WHERE dl.login_name = session_user
+     AND dl.login_oid = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = session_user)
+     AND dl.revoked_at IS NULL AND (dl.expires_at IS NULL OR dl.expires_at > pg_catalog.now())
+     AND dv.revoked_at IS NULL
+     AND ge.revoked_at IS NULL AND (ge.expires_at IS NULL OR ge.expires_at > pg_catalog.now())
+  UNION ALL
+  SELECT al.workspace_id, pr.project_id, al.principal_id, al.device_id,
+         ge.capabilities, dv.allows_borrowed_reads, ws.workspace_policy
+    FROM engram.agent_login al
+    JOIN engram.device dv ON dv.workspace_id = al.workspace_id AND dv.device_id = al.device_id
+    JOIN engram.workspace ws ON ws.workspace_id = al.workspace_id
+    JOIN engram.project pr ON pr.workspace_id = al.workspace_id AND pr.project_id = engram._pinned_project()
+                          AND pr.enrolment_mode = 'automatic'
+    JOIN engram.grant_entry ge ON ge.workspace_id = al.workspace_id AND ge.project_id = pr.project_id
+                              AND ge.principal_id = al.principal_id
+   WHERE al.login_name = session_user
+     AND al.login_oid = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = session_user)
+     AND al.revoked_at IS NULL AND (al.expires_at IS NULL OR al.expires_at > pg_catalog.now())
+     AND dv.revoked_at IS NULL
+     AND ge.revoked_at IS NULL AND (ge.expires_at IS NULL OR ge.expires_at > pg_catalog.now())
+     AND (SELECT d.deployment_mode FROM engram.deployment d) = 'standard';
+
+  IF pg_catalog.current_setting('engram.cross_project_read', true) = 'on' THEN
+    RETURN QUERY
+  SELECT al.workspace_id, pr.project_id, al.principal_id, al.device_id,
+         ARRAY['read'], dv.allows_borrowed_reads, ws.workspace_policy
+    FROM engram.agent_login al
+    JOIN engram.device dv ON dv.workspace_id = al.workspace_id AND dv.device_id = al.device_id
+    JOIN engram.workspace ws ON ws.workspace_id = al.workspace_id
+    JOIN engram.project pr ON pr.workspace_id = al.workspace_id AND pr.project_id = engram._pinned_project()
+                          AND pr.enrolment_mode = 'automatic'
+   WHERE ws.workspace_policy = 'personal' AND ws.cross_project_reads
+     AND dv.allows_borrowed_reads
+     AND al.login_name = session_user
+     AND al.login_oid = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = session_user)
+     AND al.revoked_at IS NULL AND (al.expires_at IS NULL OR al.expires_at > pg_catalog.now())
+     AND dv.revoked_at IS NULL
+     AND NOT EXISTS (SELECT 1 FROM engram.grant_entry ge
+                      WHERE ge.workspace_id = al.workspace_id AND ge.project_id = pr.project_id
+                        AND ge.principal_id = al.principal_id)
+     AND (SELECT d.deployment_mode FROM engram.deployment d) = 'standard';
+  END IF;
+
+  -- A call by a host application: the one row that engram_host.call wrote in
+  -- this very transaction and removes before it returns. See host_scope. No
+  -- setting takes part in this branch.
+  RETURN QUERY
+  SELECT hs.workspace_id, hs.project_id, hs.principal_id, hs.device_id,
+         ge.capabilities, dv.allows_borrowed_reads, ws.workspace_policy
+    FROM engram.host_scope hs
+    JOIN engram.device dv ON dv.workspace_id = hs.workspace_id AND dv.device_id = hs.device_id
+    JOIN engram.grant_entry ge ON ge.workspace_id = hs.workspace_id AND ge.project_id = hs.project_id
+                              AND ge.principal_id = hs.principal_id
+    JOIN engram.workspace ws ON ws.workspace_id = hs.workspace_id
+   WHERE hs.backend_pid       = pg_catalog.pg_backend_pid()
+     AND hs.transaction_id    = pg_catalog.pg_current_xact_id_if_assigned()
+     AND hs.server_started_at = pg_catalog.pg_postmaster_start_time()
+     AND dv.revoked_at IS NULL
+     AND ge.revoked_at IS NULL AND (ge.expires_at IS NULL OR ge.expires_at > pg_catalog.now());
+END $$;
+COMMENT ON FUNCTION engram._active_scope() IS 'The single active scope of the authenticated login, or no row. A per-project login has its one project. An agent login has the pinned project, when it is automatic, in its workspace and granted to its principal, in a standard deployment. During a cross-project call (engram.cross_project_read) an ungranted automatic project of a personal workspace that allows it is admitted for reading only. During engram_host.call, the workspace and person that call states.';
+
 GRANT USAGE, CREATE ON SCHEMA engram_host TO pgengram_admin;
+GRANT CREATE ON SCHEMA engram TO pgengram_admin;
+RESET ROLE;
+
+-- call runs as the administration role and passes these on. Without a scope
+-- each of them still answers PE001.
+SET LOCAL ROLE pgengram_exec;
+GRANT EXECUTE ON FUNCTION engram.open_case(uuid, uuid, jsonb), engram.checkpoint(uuid, uuid, jsonb),
+                          engram.record_claim(uuid, uuid, jsonb), engram.revise_claim(uuid, uuid, jsonb),
+                          engram.get_case(uuid, uuid, jsonb), engram.get_timeline(uuid, uuid, jsonb)
+  TO pgengram_admin;
 RESET ROLE;
 
 -- ---------------------------------------------------------------------------
@@ -126,11 +267,97 @@ BEGIN
 END $$;
 COMMENT ON FUNCTION engram_host.ensure_workspace(text, text) IS 'The workspace for a host application''s key, created on first use as a restricted workspace with one project and one device. Creates the deployment, in standard mode, when there is none. The title is used only on creation. PE006 for a key outside 1 to 400 characters or a title outside 1 to 300.';
 
-GRANT EXECUTE ON FUNCTION engram_host.ensure_workspace(text, text) TO pgengram_host;
+-- Runs with the rights of its caller, so it is of use to pgengram_admin only.
+CREATE FUNCTION engram._host_principal(p_workspace_id uuid, p_project_id uuid, p_principal_key text)
+RETURNS uuid
+LANGUAGE plpgsql SET search_path = pg_catalog, engram, pg_temp AS $$
+DECLARE
+  found_principal_id uuid;
+BEGIN
+  SELECT hp.principal_id INTO found_principal_id
+    FROM engram.host_principal hp WHERE hp.workspace_id = p_workspace_id AND hp.principal_key = p_principal_key;
+  IF FOUND THEN
+    RETURN found_principal_id;
+  END IF;
+
+  -- The key comes first: of two first calls, the later waits here and then
+  -- creates nothing. The foreign keys are checked when the statement ends.
+  WITH new_person AS (
+    INSERT INTO engram.host_principal (workspace_id, principal_key, principal_id)
+    VALUES (p_workspace_id, p_principal_key, pg_catalog.gen_random_uuid())
+    ON CONFLICT (workspace_id, principal_key) DO NOTHING
+    RETURNING principal_id
+  ), new_principal AS (
+    -- A name holds 200 characters and a key 400. A cut key gets the id, so
+    -- that two people never share a name.
+    INSERT INTO engram.principal (workspace_id, principal_id, principal_alias)
+    SELECT p_workspace_id, np.principal_id,
+           CASE WHEN pg_catalog.length(p_principal_key) <= 200 THEN p_principal_key
+                ELSE pg_catalog.left(p_principal_key, 163) || ' ' || np.principal_id::text END
+      FROM new_person np
+  )
+  INSERT INTO engram.grant_entry (workspace_id, project_id, principal_id, capabilities)
+  SELECT p_workspace_id, p_project_id, np.principal_id, ARRAY['read', 'write'] FROM new_person np;
+
+  SELECT hp.principal_id INTO found_principal_id
+    FROM engram.host_principal hp WHERE hp.workspace_id = p_workspace_id AND hp.principal_key = p_principal_key;
+  RETURN found_principal_id;
+END $$;
+COMMENT ON FUNCTION engram._host_principal(uuid, uuid, text) IS 'The principal for a host application''s person, created on first use with read and write capabilities on the workspace''s one project. Revoking that grant shuts the person out; it is not created again.';
+
+CREATE FUNCTION engram_host.call(p_workspace_key text, p_principal_key text, p_operation text, p_input jsonb)
+RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, engram, pg_temp SET jit = off AS $$
+DECLARE
+  target engram.host_workspace;
+  target_deployment_id uuid;
+  stated_principal_id uuid;
+  result jsonb;
+BEGIN
+  IF p_operation IS NULL OR p_operation NOT IN ('open_case', 'checkpoint', 'record_claim', 'revise_claim', 'get_case', 'get_timeline') THEN
+    RAISE EXCEPTION 'pgengram: unknown operation' USING ERRCODE = 'PE006';
+  END IF;
+  IF p_principal_key IS NULL OR pg_catalog.length(p_principal_key) NOT BETWEEN 1 AND 400 THEN
+    RAISE EXCEPTION 'pgengram: principal key must be 1 to 400 characters' USING ERRCODE = 'PE006';
+  END IF;
+  SELECT hw.* INTO target FROM engram.host_workspace hw WHERE hw.workspace_key = p_workspace_key;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'pgengram: not available' USING ERRCODE = 'PE004';
+  END IF;
+  SELECT d.deployment_id INTO target_deployment_id FROM engram.deployment d;
+  stated_principal_id := engram._host_principal(target.workspace_id, target.project_id, p_principal_key);
+
+  INSERT INTO engram.host_scope (backend_pid, transaction_id, server_started_at, workspace_id, project_id, principal_id, device_id)
+  VALUES (pg_catalog.pg_backend_pid(), pg_catalog.pg_current_xact_id(), pg_catalog.pg_postmaster_start_time(),
+          target.workspace_id, target.project_id, stated_principal_id, target.device_id);
+
+  -- This function has administration rights, so each operation is written out:
+  -- no name is ever built from what the caller sent. There is no exception
+  -- handler: an error undoes the row above together with everything else.
+  CASE p_operation
+    WHEN 'open_case'    THEN result := engram.open_case(target_deployment_id, target.project_id, p_input);
+    WHEN 'checkpoint'   THEN result := engram.checkpoint(target_deployment_id, target.project_id, p_input);
+    WHEN 'record_claim' THEN result := engram.record_claim(target_deployment_id, target.project_id, p_input);
+    WHEN 'revise_claim' THEN result := engram.revise_claim(target_deployment_id, target.project_id, p_input);
+    WHEN 'get_case'     THEN result := engram.get_case(target_deployment_id, target.project_id, p_input);
+    WHEN 'get_timeline' THEN result := engram.get_timeline(target_deployment_id, target.project_id, p_input);
+  END CASE;
+
+  DELETE FROM engram.host_scope hs
+   WHERE hs.backend_pid = pg_catalog.pg_backend_pid()
+     AND hs.transaction_id = pg_catalog.pg_current_xact_id()
+     AND hs.server_started_at = pg_catalog.pg_postmaster_start_time();
+  -- _resolve_scope left the project id where the caller could read it.
+  PERFORM pg_catalog.set_config('engram.pinned_project', '', true);
+  RETURN result;
+END $$;
+COMMENT ON FUNCTION engram_host.call(text, text, text, jsonb) IS 'Runs one operation (open_case, checkpoint, record_claim, revise_claim, get_case or get_timeline) in the workspace of a key, as the stated person, who is created on first use. Input, result and errors are those of the operation. Needs a read-write transaction, reads included. PE004 for an unknown workspace key, PE006 for an unknown operation or a person key outside 1 to 400 characters, PE001 for a revoked person or a login that has a pgengram scope of its own.';
+
+GRANT EXECUTE ON FUNCTION engram_host.ensure_workspace(text, text), engram_host.call(text, text, text, jsonb) TO pgengram_host;
 
 RESET ROLE;
 
 SET LOCAL ROLE pgengram_owner;
-REVOKE CREATE ON SCHEMA engram_host FROM pgengram_admin;
+REVOKE CREATE ON SCHEMA engram_host, engram FROM pgengram_admin;
 
 RESET ROLE;
