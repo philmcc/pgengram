@@ -65,7 +65,6 @@ cat > dist/pgengram.rb <<FORMULA
 class Pgengram < Formula
   desc "Shared working memory for coding agents, in your own PostgreSQL"
   homepage "https://pgengram.com"
-  version "$version"
   license "Apache-2.0"
 
   on_macos do
