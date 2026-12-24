@@ -74,6 +74,7 @@ Owner (administrative connection, never given to an agent):
   pgengram erase             --workspace ID --project ID (--case ID | --claim ID | --session ID | --whole-project) --confirm ID
   pgengram erasure export    --out FILE
   pgengram erasure reapply   --ledger FILE
+  pgengram schema export     --dir DIR       the schema as SQL files for psql, for a host application (no connection)
 
 Each device:
   pgengram connect     --descriptor FILE [--local-only] [--sslrootcert FILE] [--keep-descriptor]
@@ -229,6 +230,15 @@ func (c *invocation) dispatch(arguments []string) error {
 			return usagef("erasure: unknown subcommand (not echoed); run `pgengram help`")
 		}
 		return c.runLifecycle(name+" "+subcommand, subArguments)
+	case "schema":
+		subcommand, subArguments, err := sub()
+		if err != nil {
+			return err
+		}
+		if subcommand != "export" {
+			return usagef("schema: unknown subcommand (not echoed); use export")
+		}
+		return c.runSchemaExport(subArguments)
 	case "record":
 		return c.runRecord(rest)
 	case "flush":

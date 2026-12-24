@@ -119,36 +119,22 @@ func TestApplyRollsBackFailedMigrationCompletely(t *testing.T) {
 // would be on a managed PostgreSQL service.
 func TestApplyWorksForNonSuperuserInstallerWithCreateRole(t *testing.T) {
 	cluster := testpg.Clusters(t, 3)[2]
-	databaseName, adminDSN := testpg.NewDatabase(t, cluster)
+	databaseName, _ := testpg.NewDatabase(t, cluster)
 	ctx := context.Background()
-	superuserConnection, err := pgx.Connect(ctx, adminDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer superuserConnection.Close(ctx)
-	const installerName = "pge_test_installer"
-	installerPassword := testpg.RandomToken(12)
-	for _, statement := range []string{
-		`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pge_test_installer') THEN CREATE ROLE pge_test_installer LOGIN CREATEROLE; END IF; END $$`,
-		"ALTER ROLE " + installerName + " PASSWORD '" + installerPassword + "'",
-		"GRANT CREATE ON DATABASE " + databaseName + " TO " + installerName,
-	} {
-		if _, err := superuserConnection.Exec(ctx, statement); err != nil {
-			t.Fatalf("%s: %v", statement, err)
-		}
-	}
-	installerConnection, err := pgx.Connect(ctx, cluster.DSN(installerName, installerPassword, databaseName, "disable"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer installerConnection.Close(ctx)
 	migrationSet, err := migrate.Load(migrations.Files)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := migrate.Apply(ctx, installerConnection, migrationSet); err != nil {
-		t.Fatalf("non-superuser installer: %v", err)
-	}
+	var installerConnection *pgx.Conn
+	testpg.AsInstaller(t, cluster, databaseName, func(installerDSN string) {
+		if installerConnection, err = pgx.Connect(ctx, installerDSN); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := migrate.Apply(ctx, installerConnection, migrationSet); err != nil {
+			t.Fatalf("non-superuser installer: %v", err)
+		}
+	})
+	defer installerConnection.Close(ctx)
 
 	// The same non-superuser can administer: provision and issue a login that works.
 	administrator := admin.New(installerConnection)

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -134,8 +135,83 @@ func NewDatabase(t testing.TB, cluster ClusterInfo) (databaseName string, adminD
 	return databaseName, cluster.DSN(cluster.User, cluster.Password, databaseName, "disable")
 }
 
-// NewMigratedDatabase creates a database and applies every migration, but does
-// not initialise the deployment, so DeploymentID is empty.
+// SupportsDeviceLogins reports whether device and agent logins can be issued
+// here. Below PostgreSQL 16 only a host application can use pgengram.
+func (c ClusterInfo) SupportsDeviceLogins() bool { return c.Major >= 16 }
+
+// InstallerLoginName is a login with CREATEROLE and without superuser, as an
+// owner has on a managed service. All tests of a cluster share it.
+const InstallerLoginName = "pge_test_installer"
+
+// AsInstaller lets the installer login create schemas in the database, the
+// least it needs, and calls install with its DSN. Roles belong to the whole
+// server, so one installation at a time runs on a cluster, whichever test
+// process starts it.
+func AsInstaller(t testing.TB, cluster ClusterInfo, databaseName string, install func(installerDSN string)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	maintenanceConnection, err := pgx.Connect(ctx, cluster.DSN(cluster.User, cluster.Password, "postgres", "disable"))
+	if err != nil {
+		t.Fatalf("connect to disposable cluster: %v", err)
+	}
+	defer maintenanceConnection.Close(ctx)
+	for _, statement := range []string{
+		`SELECT pg_advisory_lock(hashtext('pgengram test installer'))`,
+		`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '` + InstallerLoginName + `') THEN
+		   CREATE ROLE ` + InstallerLoginName + ` LOGIN CREATEROLE INHERIT PASSWORD '` + cluster.Password + `'; END IF; END $$`,
+		"GRANT CREATE ON DATABASE " + pgx.Identifier{databaseName}.Sanitize() + " TO " + InstallerLoginName,
+	} {
+		if _, err := maintenanceConnection.Exec(ctx, statement); err != nil {
+			t.Fatalf("prepare the installer login: %v", err)
+		}
+	}
+	install(cluster.DSN(InstallerLoginName, cluster.Password, databaseName, "disable"))
+}
+
+// MustExportFiles writes the SQL files for psql into a temporary directory.
+func MustExportFiles(t testing.TB) (directory string) {
+	t.Helper()
+	migrationSet, err := migrate.Load(migrations.Files)
+	if err != nil {
+		t.Fatalf("load migrations: %v", err)
+	}
+	directory = t.TempDir()
+	if _, err := migrate.Export(directory, migrationSet); err != nil {
+		t.Fatalf("export the schema: %v", err)
+	}
+	return directory
+}
+
+// InstallFromFiles applies the exported files of the directory that are meant
+// for this cluster, as a host application would: with the server's own psql, as
+// a login that is not a superuser, one transaction per file.
+func InstallFromFiles(t testing.TB, cluster ClusterInfo, databaseName, directory string) {
+	t.Helper()
+	AsInstaller(t, cluster, databaseName, func(string) {
+		inContainer := func(arguments ...string) {
+			t.Helper()
+			command := exec.Command("docker", arguments...)
+			command.Env = append(os.Environ(), "PGPASSWORD="+cluster.Password)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("install from files: %v: %s", err, output)
+			}
+		}
+		containerDirectory := "/tmp/" + databaseName + "_schema"
+		inContainer("cp", directory, cluster.Name+":"+containerDirectory)
+		inContainer("exec", "-e", "PGPASSWORD", cluster.Name, "sh", "-euc", `
+			for file in "$1"/[0-9]*.sql; do
+			  case "$file" in *.pg14.sql) major=14 ;; *) major=16 ;; esac
+			  [ "$major" = "$4" ] || continue
+			  psql -q -h 127.0.0.1 -U "$2" -d "$3" -v ON_ERROR_STOP=1 --single-transaction -f "$file"
+			done
+			rm -rf "$1"`, "sh", containerDirectory, InstallerLoginName, databaseName, map[bool]string{true: "16", false: "14"}[cluster.SupportsDeviceLogins()])
+	})
+}
+
+// NewMigratedDatabase creates a database and applies every migration, from
+// the exported files below PostgreSQL 16, but does not initialise the
+// deployment, so DeploymentID is empty.
 func NewMigratedDatabase(t testing.TB, cluster ClusterInfo) *Deployment {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -144,6 +220,14 @@ func NewMigratedDatabase(t testing.TB, cluster ClusterInfo) *Deployment {
 	installerConnection, err := pgx.Connect(ctx, adminDSN)
 	if err != nil {
 		t.Fatalf("connect installer: %v", err)
+	}
+	if !cluster.SupportsDeviceLogins() {
+		// The installer refuses such a server, so these come from the files.
+		installerConnection.Close(ctx)
+		InstallFromFiles(t, cluster, databaseName, MustExportFiles(t))
+		adminPool := OpenPool(t, adminDSN)
+		return &Deployment{Cluster: cluster, DatabaseName: databaseName, AdminDSN: adminDSN, AdminPool: adminPool,
+			Administrator: admin.New(adminPool)}
 	}
 	migrationSet, err := migrate.Load(migrations.Files)
 	if err != nil {

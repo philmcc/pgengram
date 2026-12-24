@@ -217,23 +217,36 @@ func TestOnlyTheHostRoleCanCallEngramHost(t *testing.T) {
 	if len(calls) == 0 {
 		t.Fatal("no functions found in engram_host")
 	}
-	refusedPools := map[string]*pgxpool.Pool{
-		"device login": deployment.MustLogin(t, scope, deviceID, "claude-code", "read", "write", "verify").Pool,
-		"agent login":  deployment.MustAgentLogin(t, workspaceID, deviceID, "claude-code").Pool,
-		"plain login":  deployment.MustPlainLogin(t),
-	}
-	// These logins may look into the schema, so the right to execute each
-	// function is the only rule left to refuse them.
-	for _, pool := range refusedPools {
-		mustAdminExec(t, ctx, deployment, "GRANT USAGE ON SCHEMA engram_host TO "+pgx.Identifier{pool.Config().ConnConfig.User}.Sanitize())
+	for loginKind, newPool := range map[string]func(t *testing.T) *pgxpool.Pool{
+		"device login": func(t *testing.T) *pgxpool.Pool {
+			needsDeviceLogins(t)
+			return deployment.MustLogin(t, scope, deviceID, "claude-code", "read", "write", "verify").Pool
+		},
+		"agent login": func(t *testing.T) *pgxpool.Pool {
+			needsDeviceLogins(t)
+			return deployment.MustAgentLogin(t, workspaceID, deviceID, "claude-code").Pool
+		},
+		"plain login": func(t *testing.T) *pgxpool.Pool { return deployment.MustPlainLogin(t) },
+		"runtime member": func(t *testing.T) *pgxpool.Pool {
+			pool := deployment.MustPlainLogin(t)
+			mustJoinRuntime(t, ctx, deployment, pool)
+			return pool
+		},
+	} {
+		t.Run(loginKind, func(t *testing.T) {
+			pool := newPool(t)
+			// This login may look into the schema, so the right to execute each
+			// function is the only rule left to refuse it.
+			mustAdminExec(t, ctx, deployment, "GRANT USAGE ON SCHEMA engram_host TO "+pgx.Identifier{pool.Config().ConnConfig.User}.Sanitize())
+			for _, call := range calls {
+				if _, err := pool.Exec(ctx, call); !isSQLState(err, "42501") {
+					t.Errorf("%s: want 42501, got %v", call, err)
+				}
+			}
+		})
 	}
 	hostPool := deployment.MustHostLogin(t)
 	for _, call := range calls {
-		for loginKind, pool := range refusedPools {
-			if _, err := pool.Exec(ctx, call); !isSQLState(err, "42501") {
-				t.Errorf("%s as a %s: want 42501, got %v", call, loginKind, err)
-			}
-		}
 		if _, err := hostPool.Exec(ctx, call); isSQLState(err, "42501") {
 			t.Errorf("%s as the host login must be permitted, got %v", call, err)
 		}
@@ -797,20 +810,24 @@ func TestUnprivilegedLoginReachesHostCallsOnlyThroughAWrapper(t *testing.T) {
 	}
 
 	// A login with a project of its own would have two scopes, so it is refused.
-	workspaceID := deployment.MustWorkspace(t, "personal")
-	// ensure_workspace created the deployment, so the test helper does not know its id.
-	if err := deployment.AdminPool.QueryRow(ctx, `SELECT deployment_id::text FROM engram.deployment`).Scan(&deployment.DeploymentID); err != nil {
-		t.Fatal(err)
-	}
-	deviceID := deployment.MustDevice(t, workspaceID, "laptop", true)
-	device := deployment.MustLogin(t, deployment.MustProject(t, workspaceID, "p", "P"), deviceID, "claude-code")
-	if _, err := device.Pool.Exec(ctx, `SELECT app.memory('get_timeline', '{}')`); !isSQLState(err, "PE001") {
-		t.Errorf("a device login through the wrapper: want PE001, got %v", err)
-	}
-	mustOpenCase(t, ctx, clientFor(t, deployment, device), "Its own project still works")
+	t.Run("a device login has two scopes", func(t *testing.T) {
+		needsDeviceLogins(t)
+		workspaceID := deployment.MustWorkspace(t, "personal")
+		// ensure_workspace created the deployment, so the test helper does not know its id.
+		if err := deployment.AdminPool.QueryRow(ctx, `SELECT deployment_id::text FROM engram.deployment`).Scan(&deployment.DeploymentID); err != nil {
+			t.Fatal(err)
+		}
+		deviceID := deployment.MustDevice(t, workspaceID, "laptop", true)
+		device := deployment.MustLogin(t, deployment.MustProject(t, workspaceID, "p", "P"), deviceID, "claude-code")
+		if _, err := device.Pool.Exec(ctx, `SELECT app.memory('get_timeline', '{}')`); !isSQLState(err, "PE001") {
+			t.Errorf("a device login through the wrapper: want PE001, got %v", err)
+		}
+		mustOpenCase(t, ctx, clientFor(t, deployment, device), "Its own project still works")
+	})
 }
 
 func TestAgentLoginThroughAWrapperGetsTheHostScopeOnly(t *testing.T) {
+	needsDeviceLogins(t)
 	ctx := testContext(t)
 	deployment := standardDeployment(t)
 	hostPool := deployment.MustHostLogin(t)

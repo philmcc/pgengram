@@ -229,6 +229,23 @@ BEGIN
 END $$;
 COMMENT ON FUNCTION engram._active_scope() IS 'The single active scope of the authenticated login, or no row. A per-project login has its one project. An agent login has the pinned project, when it is automatic, in its workspace and granted to its principal, in a standard deployment. During a cross-project call (engram.cross_project_read) an ungranted automatic project of a personal workspace that allows it is admitted for reading only. During engram_host.call, the workspace and person that call states.';
 
+-- PostgreSQL 16 can grant a role without the right to SET ROLE to it, which
+-- every device and agent login relies on. On 14 and 15 this schema serves a
+-- host application only, so a login cannot be registered there. The refusal
+-- undoes the login role as well, because it ends the statement that issues it.
+CREATE FUNCTION engram._login_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, engram, pg_temp AS $$
+BEGIN
+  IF pg_catalog.current_setting('server_version_num')::integer < 160000 THEN
+    RAISE EXCEPTION 'pgengram: a device or agent login needs PostgreSQL 16 or newer' USING ERRCODE = 'PE006';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER login_guard BEFORE INSERT ON engram.device_login
+  FOR EACH ROW EXECUTE FUNCTION engram._login_guard();
+CREATE TRIGGER login_guard BEFORE INSERT ON engram.agent_login
+  FOR EACH ROW EXECUTE FUNCTION engram._login_guard();
+
 -- Erasing left the commit, branch and paths that a caller reported: on an
 -- event that is blanked in place, and on the revision with which an erased case
 -- ruled out a claim that stays. The two functions below clear them.

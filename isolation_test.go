@@ -571,7 +571,14 @@ func TestCatalogueInvariantsNoPublicExecuteFixedSearchPathForcedRLSAndSafeRuntim
 	ctx := testContext(t)
 	workspaceID := deployment.MustWorkspace(t, "personal")
 	scope := deployment.MustProject(t, workspaceID, "p", "P")
-	login := deployment.MustLogin(t, scope, deployment.MustDevice(t, workspaceID, "laptop", true), "claude-code")
+	// Below PostgreSQL 16 there are no device logins, so what the runtime role
+	// itself may do is checked there.
+	runtimeRole := "pgengram_runtime"
+	var login *testpg.RuntimeLogin
+	if cluster.SupportsDeviceLogins() {
+		login = deployment.MustLogin(t, scope, deployment.MustDevice(t, workspaceID, "laptop", true), "claude-code")
+		runtimeRole = login.LoginName
+	}
 
 	assertEmpty := func(description, query string, args ...any) {
 		t.Helper()
@@ -636,7 +643,7 @@ func TestCatalogueInvariantsNoPublicExecuteFixedSearchPathForcedRLSAndSafeRuntim
 	assertEmpty("internal or admin functions executable by a runtime login", `
 		SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 		 WHERE (n.nspname = 'engram_admin' OR (n.nspname = 'engram' AND p.proname LIKE '\_%'))
-		   AND has_function_privilege($1, p.oid, 'EXECUTE')`, login.LoginName)
+		   AND has_function_privilege($1, p.oid, 'EXECUTE')`, runtimeRole)
 	assertEmpty("tables without ENABLE and FORCE row level security", `
 		SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		 WHERE n.nspname = 'engram' AND c.relkind = 'r' AND c.relname <> 'schema_migration'
@@ -644,7 +651,7 @@ func TestCatalogueInvariantsNoPublicExecuteFixedSearchPathForcedRLSAndSafeRuntim
 	assertEmpty("tables a runtime login holds any privilege on", `
 		SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		 WHERE n.nspname IN ('engram', 'engram_admin') AND c.relkind = 'r'
-		   AND has_table_privilege($1, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')`, login.LoginName)
+		   AND has_table_privilege($1, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')`, runtimeRole)
 	assertEmpty("tables owned by the function executor", `
 		SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		 WHERE n.nspname = 'engram' AND c.relkind = 'r' AND pg_get_userbyid(c.relowner) = 'pgengram_exec'`)
@@ -652,14 +659,19 @@ func TestCatalogueInvariantsNoPublicExecuteFixedSearchPathForcedRLSAndSafeRuntim
 		SELECT rolname FROM pg_roles WHERE (rolname LIKE 'pge\_%' OR rolname LIKE 'pgengram\_%') AND rolname <> 'pge_test_installer'
 		   AND (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)`)
 	assertEmpty("group roles that can log in", `SELECT rolname FROM pg_roles WHERE rolname LIKE 'pgengram\_%' AND rolcanlogin`)
-	assertEmpty("runtime login with membership beyond pgengram_runtime, or with SET or ADMIN", `
+	assertEmpty("pgengram group roles that are members of a role", `
 		SELECT r.rolname || ' in ' || g.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member JOIN pg_roles g ON g.oid = m.roleid
-		 WHERE r.rolname = $1 AND (g.rolname <> 'pgengram_runtime' OR m.set_option OR m.admin_option)`, login.LoginName)
+		 WHERE r.rolname LIKE 'pgengram\_%'`)
 	assertEmpty("schema privileges for PUBLIC", `
 		SELECT nspname FROM pg_namespace WHERE nspname IN ('engram', 'engram_admin', 'engram_host')
 		   AND (has_schema_privilege('public', oid, 'USAGE') OR has_schema_privilege('public', oid, 'CREATE'))`)
-	if !strings.HasPrefix(login.LoginName, "pge_") || strings.Contains(login.LoginName, "laptop") || strings.Contains(login.LoginName, "claude") {
-		t.Errorf("login names must be opaque, got %s", login.LoginName)
+	if cluster.SupportsDeviceLogins() {
+		assertEmpty("runtime login with membership beyond pgengram_runtime, or with SET or ADMIN", `
+		SELECT r.rolname || ' in ' || g.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member JOIN pg_roles g ON g.oid = m.roleid
+		 WHERE r.rolname = $1 AND (g.rolname <> 'pgengram_runtime' OR m.set_option OR m.admin_option)`, login.LoginName)
+		if !strings.HasPrefix(login.LoginName, "pge_") || strings.Contains(login.LoginName, "laptop") || strings.Contains(login.LoginName, "claude") {
+			t.Errorf("login names must be opaque, got %s", login.LoginName)
+		}
 	}
 
 	// Default deny: the executor role itself sees no rows without a mapped session_user.
@@ -669,10 +681,14 @@ func TestCatalogueInvariantsNoPublicExecuteFixedSearchPathForcedRLSAndSafeRuntim
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	client := clientFor(t, deployment, login)
-	if _, err := client.OpenCase(ctx, pgengram.OpenCaseInput{RequestID: newRequestID(), Title: "row for the default-deny check"}); err != nil {
+	if login != nil {
+		mustOpenCase(t, ctx, clientFor(t, deployment, login), "row for the default-deny check")
+	}
+	hostPool := deployment.MustHostLogin(t)
+	if _, err := ensureWorkspace(ctx, hostPool, "team", "Team"); err != nil {
 		t.Fatal(err)
 	}
+	mustHostCall(t, ctx, hostPool, "team", "ann", "open_case", fields{"request_id": newRequestID(), "title": "row of a host application"})
 	if _, err := tx.Exec(ctx, `SET LOCAL ROLE pgengram_exec`); err != nil {
 		t.Fatal(err)
 	}
