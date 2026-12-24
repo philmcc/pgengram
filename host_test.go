@@ -510,6 +510,21 @@ func TestHostCallRecordsTheStatedPersonAsActor(t *testing.T) {
 	}
 }
 
+// mustWaitForLock returns once a session of this database waits for a lock.
+// The call that is expected to wait must not finish before that.
+func mustWaitForLock(t testing.TB, ctx context.Context, deployment *testpg.Deployment, callDone <-chan error) {
+	t.Helper()
+	for adminCount(t, ctx, deployment, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
+		select {
+		case err := <-callDone:
+			t.Fatalf("the second call must wait for the first, got %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
 func TestConcurrentFirstCallsCreateOnePerson(t *testing.T) {
 	ctx := testContext(t)
 	deployment, hostPool := newHostDatabase(t, ctx, "team")
@@ -521,15 +536,7 @@ func TestConcurrentFirstCallsCreateOnePerson(t *testing.T) {
 		_, _, err := hostCall(ctx, hostPool, "team", "ann", "open_case", fields{"request_id": newRequestID(), "title": "Second"})
 		secondDone <- err
 	}()
-	for adminCount(t, ctx, deployment, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
-		select {
-		case err := <-secondDone:
-			t.Fatalf("the second call must wait for the first, got %v", err)
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
+	mustWaitForLock(t, ctx, deployment, secondDone)
 	if err := first.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1261,6 +1268,157 @@ func TestHostEraseAndHostExportWorkForAnUnprivilegedLoginThroughAWrapper(t *test
 	}
 	if output := exported(); strings.Contains(output, content.marker) {
 		t.Errorf("the export still holds erased content: %s", output)
+	}
+	if places := columnsHolding(t, ctx, deployment.AdminPool, content.marker); len(places) != 0 {
+		t.Errorf("the erased text is still in %v", places)
+	}
+}
+
+// rowsNaming returns, as text, every row of every pgengram table that holds
+// any of the given strings.
+func rowsNaming(t testing.TB, ctx context.Context, deployment *testpg.Deployment, needles ...string) string {
+	t.Helper()
+	var query string
+	if err := deployment.AdminPool.QueryRow(ctx, `
+		SELECT string_agg(format('SELECT %L || to_jsonb(t)::text AS line FROM engram.%I t WHERE to_jsonb(t)::text ILIKE ANY ($1::text[])', c.relname || ' ', c.relname), ' UNION ALL ')
+		  FROM pg_class c WHERE c.relnamespace = 'engram'::regnamespace AND c.relkind IN ('r', 'p')`).Scan(&query); err != nil {
+		t.Fatal(err)
+	}
+	patterns := make([]string, len(needles))
+	for index, needle := range needles {
+		patterns[index] = "%" + needle + "%"
+	}
+	var lines string
+	if err := deployment.AdminPool.QueryRow(ctx, "SELECT coalesce(string_agg(line, E'\n' ORDER BY line), '') FROM ("+query+") AS found", patterns).Scan(&lines); err != nil {
+		t.Fatal(err)
+	}
+	return lines
+}
+
+// A request id belongs to one person, so two people may use the same one.
+// Erasing what one of them wrote must leave the other's record alone.
+func TestHostEraseLeavesAnotherPersonsWriteWithTheSameRequestID(t *testing.T) {
+	claimInput := func(requestID, marker string) fields {
+		return fields{"request_id": requestID, "subject": fields{"kind": "file", "key": marker}, "predicate": "is", "kind": "hypothesis", "summary": "claim " + marker,
+			"evidence": []fields{{"source_type": "report", "external_ref": "claim-" + marker}}, "provenance": fields{"session": marker, "source_branch": marker, "paths": []string{marker}}}
+	}
+	caseInput := func(requestID, marker string) fields {
+		return fields{"request_id": requestID, "title": "case " + marker, "next_step": "next " + marker, "provenance": fields{"session": marker, "source_branch": marker}}
+	}
+	type write struct {
+		operation string
+		input     fields
+	}
+	type caller func(personKey, operation string, input fields) fields
+	// Each writes as ann and returns what to erase, and what bob then writes with the same request id.
+	for name, prepare := range map[string]func(call caller, shared, annMarker, bobMarker string) (annKind, annID string, bobWrite write){
+		"a case and a claim": func(call caller, shared, annMarker, bobMarker string) (string, string, write) {
+			opened := call("ann", "open_case", caseInput(shared, annMarker))
+			return "case", opened["case_id"].(string), write{"record_claim", claimInput(shared, bobMarker)}
+		},
+		"a claim and a case": func(call caller, shared, annMarker, bobMarker string) (string, string, write) {
+			recorded := call("ann", "record_claim", claimInput(shared, annMarker))
+			return "claim", recorded["claim_id"].(string), write{"open_case", caseInput(shared, bobMarker)}
+		},
+		"a ruling out and a revision": func(call caller, shared, annMarker, bobMarker string) (string, string, write) {
+			hypothesis := call("carol", "record_claim", claimInput(newRequestID(), "hypothesis of carol"))
+			opened := call("ann", "open_case", caseInput(newRequestID(), annMarker))
+			call("ann", "checkpoint", fields{"request_id": shared, "case_id": opened["case_id"], "expected_revision": 1,
+				"event": fields{"kind": "hypothesis_ruled_out", "claim_id": hypothesis["claim_id"], "reason": "no: " + annMarker,
+					"evidence": []fields{{"source_type": "report", "external_ref": "against-" + annMarker}}},
+				"provenance": fields{"session": annMarker, "source_branch": annMarker, "paths": []string{annMarker}}})
+			recorded := call("bob", "record_claim", claimInput(newRequestID(), bobMarker))
+			return "case", opened["case_id"].(string), write{"revise_claim", fields{"request_id": shared, "claim_id": recorded["claim_id"], "expected_revision": 1,
+				"reason": "because " + bobMarker, "evidence": []fields{{"source_type": "report", "external_ref": "revision-" + bobMarker}},
+				"provenance": fields{"session": bobMarker, "source_branch": bobMarker, "paths": []string{bobMarker}}}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			deployment, hostPool := newHostDatabase(t, ctx, "team")
+			call := func(personKey, operation string, input fields) fields {
+				t.Helper()
+				result, _ := mustHostCall(t, ctx, hostPool, "team", personKey, operation, input)
+				return result
+			}
+			shared, annMarker, bobMarker := newRequestID(), canary("ann"), canary("bob")
+			annKind, annID, bobWrite := prepare(call, shared, annMarker, bobMarker)
+			first := call("bob", bobWrite.operation, bobWrite.input)
+			bobID := first["claim_id"]
+			if bobID == nil {
+				bobID = first["case_id"]
+			}
+			var bobPrincipalID string
+			if err := deployment.AdminPool.QueryRow(ctx, `SELECT principal_id::text FROM engram.host_principal WHERE principal_key = 'bob'`).Scan(&bobPrincipalID); err != nil {
+				t.Fatal(err)
+			}
+			before := rowsNaming(t, ctx, deployment, bobMarker, bobPrincipalID, bobID.(string))
+			if !strings.Contains(before, "receipt ") || !strings.Contains(before, shared) || strings.Contains(before, annMarker) {
+				t.Fatalf("control: want bob's records and receipt only, got\n%s", before)
+			}
+
+			if _, err := hostErase(ctx, hostPool, "team", annKind, annID); err != nil {
+				t.Fatal(err)
+			}
+			if after := rowsNaming(t, ctx, deployment, bobMarker, bobPrincipalID, bobID.(string)); after != before {
+				for _, line := range strings.Split(before, "\n") {
+					if !strings.Contains(after, line) {
+						t.Errorf("bob's record was changed or removed: %s", line)
+					}
+				}
+				t.Errorf("want bob's records unchanged, got\n%s", after)
+			}
+			if places := columnsHolding(t, ctx, deployment.AdminPool, annMarker); len(places) != 0 {
+				t.Errorf("ann's erased text is still in %v", places)
+			}
+			if receipts := adminCount(t, ctx, deployment, `SELECT count(*) FROM engram.receipt r JOIN engram.host_principal hp ON hp.principal_id = r.principal_id WHERE hp.principal_key = 'ann'`); receipts != 0 {
+				t.Errorf("%d of ann's receipts are left", receipts)
+			}
+			repeated := call("bob", bobWrite.operation, bobWrite.input)
+			if repeated["replayed"] != true {
+				t.Errorf("bob's repeated request ran again: %v", repeated)
+			}
+			first["replayed"] = true
+			if fmt.Sprint(repeated) != fmt.Sprint(first) {
+				t.Errorf("bob's repeated request: want %v, got %v", first, repeated)
+			}
+		})
+	}
+}
+
+func TestTwoHostErasuresOfOneTargetAtOnce(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	content := mustSeedHostContent(t, ctx, hostPool, "team", "ann")
+	_, unknownID := hostErase(ctx, hostPool, "team", "case", newRequestID())
+	var wanted *pgconn.PgError
+	if !errors.As(unknownID, &wanted) || wanted.Code != "PE004" {
+		t.Fatalf("a random id: want PE004, got %v", unknownID)
+	}
+	for _, target := range [][2]string{{"claim", content.claimID}, {"case", content.caseID}} {
+		first := mustBegin(t, ctx, hostPool)
+		removed, err := hostErase(ctx, first, "team", target[0], target[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondDone := make(chan error, 1)
+		go func() {
+			_, err := hostErase(ctx, hostPool, "team", target[0], target[1])
+			secondDone <- err
+		}()
+		mustWaitForLock(t, ctx, deployment, secondDone)
+		if err := first.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var refused *pgconn.PgError
+		if err := <-secondDone; !errors.As(err, &refused) || refused.Code != wanted.Code || refused.Message != wanted.Message || refused.Detail != wanted.Detail || refused.Hint != wanted.Hint {
+			t.Errorf("the second erasure of a %s: want %v, got %v", target[0], wanted, err)
+		}
+		// The ledger keeps what the first erasure removed.
+		if counted := adminCount(t, ctx, deployment, `SELECT (removed ->> $2)::integer FROM engram.erasure WHERE target_id = $1::uuid`,
+			target[1], map[string]string{"claim": "claim", "case": "work_case"}[target[0]]); counted != 1 || len(removed) == 0 {
+			t.Errorf("the ledger entry for the %s must keep its counts, got %d", target[0], counted)
+		}
 	}
 	if places := columnsHolding(t, ctx, deployment.AdminPool, content.marker); len(places) != 0 {
 		t.Errorf("the erased text is still in %v", places)

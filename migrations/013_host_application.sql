@@ -217,6 +217,184 @@ COMMENT ON FUNCTION engram._active_scope() IS 'The single active scope of the au
 GRANT UPDATE (source_commit, source_branch) ON engram.case_event TO pgengram_admin;
 GRANT UPDATE (source_commit, source_branch, source_paths) ON engram.claim_revision TO pgengram_admin;
 
+-- As in 006, except that receipts and claim revisions are matched on the
+-- writer and the request id together. A receipt is unique by both: two people
+-- in one project may use the same request id, which is ordinary where a host
+-- application states the person. Matching the request id alone removed the
+-- other person's receipt and evidence and blanked the reason of their claim.
+CREATE OR REPLACE FUNCTION engram_admin._erase_claims(p_workspace_id uuid, p_project_id uuid, p_claim_ids uuid[])
+RETURNS jsonb
+LANGUAGE plpgsql SET search_path = pg_catalog, engram, pg_temp AS $$
+DECLARE
+  evidence_ids uuid[];
+  writer_ids uuid[];
+  request_ids uuid[];
+  links_removed integer;
+  support_removed integer;
+  revisions_removed integer;
+  claims_removed integer;
+  evidence_removed integer;
+  events_blanked integer;
+  blanked_event_ids uuid[];
+BEGIN
+  IF p_claim_ids IS NULL OR pg_catalog.cardinality(p_claim_ids) = 0 THEN
+    RETURN '{}'::jsonb;
+  END IF;
+  DELETE FROM engram.link l
+   WHERE l.workspace_id = p_workspace_id AND l.project_id = p_project_id
+     AND (l.from_claim = ANY (p_claim_ids) OR l.to_claim = ANY (p_claim_ids));
+  GET DIAGNOSTICS links_removed = ROW_COUNT;
+
+  SELECT pg_catalog.array_agg(DISTINCT sp.evidence_id) INTO evidence_ids
+    FROM engram.support sp
+   WHERE sp.workspace_id = p_workspace_id AND sp.project_id = p_project_id AND sp.claim_id = ANY (p_claim_ids);
+  DELETE FROM engram.support sp
+   WHERE sp.workspace_id = p_workspace_id AND sp.project_id = p_project_id AND sp.claim_id = ANY (p_claim_ids);
+  GET DIAGNOSTICS support_removed = ROW_COUNT;
+
+  SELECT pg_catalog.array_agg(cr.source_actor_principal_id), pg_catalog.array_agg(cr.request_id) INTO writer_ids, request_ids
+    FROM engram.claim_revision cr
+   WHERE cr.workspace_id = p_workspace_id AND cr.project_id = p_project_id AND cr.claim_id = ANY (p_claim_ids);
+  DELETE FROM engram.claim_revision cr
+   WHERE cr.workspace_id = p_workspace_id AND cr.project_id = p_project_id AND cr.claim_id = ANY (p_claim_ids);
+  GET DIAGNOSTICS revisions_removed = ROW_COUNT;
+  DELETE FROM engram.claim c
+   WHERE c.workspace_id = p_workspace_id AND c.project_id = p_project_id AND c.claim_id = ANY (p_claim_ids);
+  GET DIAGNOSTICS claims_removed = ROW_COUNT;
+
+  DELETE FROM engram.receipt r
+   WHERE r.workspace_id = p_workspace_id AND r.project_id = p_project_id
+     AND (r.principal_id, r.request_id) IN
+         (SELECT w.writer_id, w.request_id FROM ROWS FROM (pg_catalog.unnest(writer_ids), pg_catalog.unnest(request_ids)) AS w(writer_id, request_id));
+
+  -- Events that quote an erased claim are blanked, with everything they
+  -- wrote elsewhere: the review reasons of claims they flagged, the case's
+  -- next step if they set it, and evidence only they name.
+  SELECT coalesce(pg_catalog.array_agg(ce.event_id), '{}'::uuid[]) INTO blanked_event_ids
+    FROM engram.case_event ce
+   WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id
+     AND ce.payload ->> 'claim_id' = ANY (SELECT claim_id::text FROM pg_catalog.unnest(p_claim_ids) AS claim_id);
+  PERFORM engram_admin._scrub_review_reasons(p_workspace_id, p_project_id, blanked_event_ids);
+  evidence_ids := coalesce(evidence_ids, '{}'::uuid[]) || engram_admin._event_evidence_ids(p_workspace_id, p_project_id, blanked_event_ids);
+  UPDATE engram.work_case wc
+     SET next_step = NULL, next_step_seq = NULL
+   WHERE wc.workspace_id = p_workspace_id AND wc.project_id = p_project_id
+     AND EXISTS (SELECT 1 FROM engram.case_event ce
+                  WHERE ce.workspace_id = wc.workspace_id AND ce.project_id = wc.project_id AND ce.case_id = wc.case_id
+                    AND ce.event_id = ANY (blanked_event_ids) AND ce.seq = wc.next_step_seq);
+  UPDATE engram.case_event ce
+     SET summary = '[erased]', payload = pg_catalog.jsonb_build_object('erased', true), session_label = NULL
+   WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id AND ce.event_id = ANY (blanked_event_ids);
+  GET DIAGNOSTICS events_blanked = ROW_COUNT;
+  evidence_removed := engram_admin._remove_unused_evidence(p_workspace_id, p_project_id, evidence_ids);
+
+  RETURN pg_catalog.jsonb_build_object('claim', claims_removed, 'claim_revision', revisions_removed, 'support', support_removed,
+                                       'link', links_removed, 'evidence', evidence_removed, 'case_event_blanked', events_blanked);
+END $$;
+
+CREATE OR REPLACE FUNCTION engram_admin._erase(p_workspace_id uuid, p_project_id uuid, p_target_kind text, p_target_id uuid, p_strict boolean)
+RETURNS jsonb
+LANGUAGE plpgsql SET search_path = pg_catalog, engram, pg_temp AS $$
+DECLARE
+  removed jsonb := '{}'::jsonb;
+  claim_ids uuid[];
+  writer_ids uuid[];
+  request_ids uuid[];
+  event_ids uuid[];
+  evidence_ids uuid[];
+  more_evidence_ids uuid[];
+  evidence_removed integer := 0;
+  events_removed integer := 0;
+  cases_removed integer := 0;
+  target_exists boolean;
+BEGIN
+  IF p_target_kind = 'claim' THEN
+    SELECT EXISTS (SELECT 1 FROM engram.claim c WHERE c.workspace_id = p_workspace_id AND c.project_id = p_project_id AND c.claim_id = p_target_id)
+      INTO target_exists;
+    IF target_exists THEN
+      removed := engram_admin._erase_claims(p_workspace_id, p_project_id, ARRAY[p_target_id]);
+    END IF;
+  ELSIF p_target_kind = 'case' THEN
+    PERFORM 1 FROM engram.work_case wc
+      WHERE wc.workspace_id = p_workspace_id AND wc.project_id = p_project_id AND wc.case_id = p_target_id FOR UPDATE;
+    target_exists := FOUND;
+    IF target_exists THEN
+      SELECT coalesce(pg_catalog.array_agg(ce.event_id), '{}'::uuid[]), coalesce(pg_catalog.array_agg(ce.actor_principal_id), '{}'::uuid[]),
+             coalesce(pg_catalog.array_agg(ce.request_id), '{}'::uuid[])
+        INTO event_ids, writer_ids, request_ids
+        FROM engram.case_event ce WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id AND ce.case_id = p_target_id;
+      -- A claim flagged because of an event in this case quotes that event.
+      PERFORM engram_admin._scrub_review_reasons(p_workspace_id, p_project_id, event_ids);
+      evidence_ids := engram_admin._event_evidence_ids(p_workspace_id, p_project_id, event_ids);
+      SELECT pg_catalog.array_agg(c.claim_id) INTO claim_ids
+        FROM engram.claim c WHERE c.workspace_id = p_workspace_id AND c.project_id = p_project_id AND c.case_id = p_target_id;
+      removed := engram_admin._erase_claims(p_workspace_id, p_project_id, claim_ids);
+      -- An event of this case may have ruled out a claim filed elsewhere. That
+      -- claim stays, with its status; the reason and the evidence this case
+      -- gave for it go.
+      SELECT coalesce(pg_catalog.array_agg(DISTINCT sp.evidence_id), '{}'::uuid[]) INTO more_evidence_ids
+        FROM engram.claim_revision cr
+        JOIN engram.support sp ON sp.workspace_id = cr.workspace_id AND sp.project_id = cr.project_id
+                              AND sp.claim_id = cr.claim_id AND sp.revision = cr.revision
+       WHERE cr.workspace_id = p_workspace_id AND cr.project_id = p_project_id
+         AND (cr.source_actor_principal_id, cr.request_id) IN
+             (SELECT w.writer_id, w.request_id FROM ROWS FROM (pg_catalog.unnest(writer_ids), pg_catalog.unnest(request_ids)) AS w(writer_id, request_id));
+      DELETE FROM engram.support sp
+       WHERE sp.workspace_id = p_workspace_id AND sp.project_id = p_project_id
+         AND EXISTS (SELECT 1 FROM engram.claim_revision cr
+                      WHERE cr.workspace_id = sp.workspace_id AND cr.project_id = sp.project_id
+                        AND cr.claim_id = sp.claim_id AND cr.revision = sp.revision
+                        AND (cr.source_actor_principal_id, cr.request_id) IN
+                            (SELECT w.writer_id, w.request_id FROM ROWS FROM (pg_catalog.unnest(writer_ids), pg_catalog.unnest(request_ids)) AS w(writer_id, request_id)));
+      UPDATE engram.claim_revision cr
+         SET reason = '[erased]', session_label = NULL
+       WHERE cr.workspace_id = p_workspace_id AND cr.project_id = p_project_id
+         AND (cr.source_actor_principal_id, cr.request_id) IN
+             (SELECT w.writer_id, w.request_id FROM ROWS FROM (pg_catalog.unnest(writer_ids), pg_catalog.unnest(request_ids)) AS w(writer_id, request_id));
+      DELETE FROM engram.case_event ce WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id AND ce.case_id = p_target_id;
+      GET DIAGNOSTICS events_removed = ROW_COUNT;
+      evidence_removed := engram_admin._remove_unused_evidence(p_workspace_id, p_project_id, evidence_ids || more_evidence_ids);
+      removed := removed || pg_catalog.jsonb_build_object('evidence', coalesce((removed ->> 'evidence')::integer, 0) + evidence_removed);
+      DELETE FROM engram.work_case wc WHERE wc.workspace_id = p_workspace_id AND wc.project_id = p_project_id AND wc.case_id = p_target_id;
+      GET DIAGNOSTICS cases_removed = ROW_COUNT;
+      DELETE FROM engram.receipt r
+       WHERE r.workspace_id = p_workspace_id AND r.project_id = p_project_id
+         AND (r.principal_id, r.request_id) IN
+             (SELECT w.writer_id, w.request_id FROM ROWS FROM (pg_catalog.unnest(writer_ids), pg_catalog.unnest(request_ids)) AS w(writer_id, request_id));
+    END IF;
+  ELSIF p_target_kind = 'project' THEN
+    IF p_target_id IS DISTINCT FROM p_project_id THEN
+      RAISE EXCEPTION 'pgengram: to erase a whole project the target id must be the project id' USING ERRCODE = 'PE006';
+    END IF;
+    SELECT EXISTS (SELECT 1 FROM engram.project p WHERE p.workspace_id = p_workspace_id AND p.project_id = p_project_id) INTO target_exists;
+    IF target_exists THEN
+      -- Stop new writes to this project's cases while its content is removed.
+      PERFORM 1 FROM engram.work_case wc WHERE wc.workspace_id = p_workspace_id AND wc.project_id = p_project_id FOR UPDATE;
+      SELECT pg_catalog.array_agg(c.claim_id) INTO claim_ids
+        FROM engram.claim c WHERE c.workspace_id = p_workspace_id AND c.project_id = p_project_id;
+      removed := engram_admin._erase_claims(p_workspace_id, p_project_id, claim_ids);
+      DELETE FROM engram.case_event ce WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id;
+      GET DIAGNOSTICS events_removed = ROW_COUNT;
+      DELETE FROM engram.work_case wc WHERE wc.workspace_id = p_workspace_id AND wc.project_id = p_project_id;
+      GET DIAGNOSTICS cases_removed = ROW_COUNT;
+      DELETE FROM engram.evidence ev WHERE ev.workspace_id = p_workspace_id AND ev.project_id = p_project_id;
+      DELETE FROM engram.receipt r WHERE r.workspace_id = p_workspace_id AND r.project_id = p_project_id;
+    END IF;
+  ELSE
+    RAISE EXCEPTION 'pgengram: target kind must be case, claim or project' USING ERRCODE = 'PE006';
+  END IF;
+
+  IF NOT target_exists THEN
+    IF p_strict THEN
+      RAISE EXCEPTION 'pgengram: nothing with that id in that project' USING ERRCODE = 'PE004';
+    END IF;
+    RETURN pg_catalog.jsonb_build_object('found', false);
+  END IF;
+  removed := removed || pg_catalog.jsonb_build_object('case_event', events_removed, 'work_case', cases_removed,
+                          'subject', engram_admin._remove_unused_subjects(p_workspace_id, p_project_id));
+  RETURN pg_catalog.jsonb_build_object('found', true, 'removed', removed);
+END $$;
+
 -- As in 007, with the two updates of provenance added. Erasing and applying
 -- the ledger after a restore both come through here.
 CREATE OR REPLACE FUNCTION engram_admin._erase_any(p_workspace_id uuid, p_project_id uuid, p_target_kind text, p_target_id uuid, p_strict boolean)
@@ -424,17 +602,17 @@ BEGIN
   IF p_target_kind IS NULL OR p_target_kind NOT IN ('case', 'claim') THEN
     RAISE EXCEPTION 'pgengram: target kind must be case or claim' USING ERRCODE = 'PE006';
   END IF;
-  -- One lookup and one refusal, so that an unknown key, an unknown id and an
-  -- id of another workspace cannot be told apart.
-  SELECT hw.* INTO target
-    FROM engram.host_workspace hw
-   WHERE hw.workspace_key = p_workspace_key
-     AND CASE p_target_kind
-           WHEN 'case' THEN EXISTS (SELECT 1 FROM engram.work_case wc
-                                     WHERE wc.workspace_id = hw.workspace_id AND wc.project_id = hw.project_id AND wc.case_id = p_target_id)
-           ELSE EXISTS (SELECT 1 FROM engram.claim c
-                         WHERE c.workspace_id = hw.workspace_id AND c.project_id = hw.project_id AND c.claim_id = p_target_id)
-         END;
+  -- One refusal, so that an unknown key, an unknown id and an id of another
+  -- workspace cannot be told apart. The row lock makes a second erasure of the
+  -- same target wait, and then find nothing.
+  SELECT hw.* INTO target FROM engram.host_workspace hw WHERE hw.workspace_key = p_workspace_key;
+  IF p_target_kind = 'case' THEN
+    PERFORM 1 FROM engram.work_case wc
+      WHERE wc.workspace_id = target.workspace_id AND wc.project_id = target.project_id AND wc.case_id = p_target_id FOR UPDATE;
+  ELSE
+    PERFORM 1 FROM engram.claim c
+      WHERE c.workspace_id = target.workspace_id AND c.project_id = target.project_id AND c.claim_id = p_target_id FOR UPDATE;
+  END IF;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'pgengram: not available' USING ERRCODE = 'PE004';
   END IF;
