@@ -1,7 +1,6 @@
 package migrate_test
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -29,28 +28,26 @@ func mustRender(t *testing.T, migration migrate.Migration, serverMajor int) stri
 }
 
 // The original file is in the rendered one unchanged, byte for byte. Before it
-// there are only the checks, after it only the ledger entry.
+// there are only checks, which change nothing, after it only the ledger entry.
 func TestRenderKeepsPostgreSQL16BodiesByteIdentical(t *testing.T) {
-	const wantBefore = `-- Checks before anything is changed: the server version, and one transaction.
-SET LOCAL pgengram.is_in_transaction = 'yes';
-DO $$ BEGIN
-  IF pg_catalog.current_setting('server_version_num')::integer < 160000 THEN
-    RAISE EXCEPTION 'pgengram: this file is for PostgreSQL 16 or newer; on 14 and 15 use FILE.pg14.sql';
-  END IF;
-  IF pg_catalog.current_setting('pgengram.is_in_transaction', true) IS DISTINCT FROM 'yes' THEN
-    RAISE EXCEPTION 'pgengram: apply this file in one transaction, with psql --single-transaction';
-  END IF;
-END $$;
--- The migration.
-`
+	changesSomething := regexp.MustCompile(`(?i)\b(CREATE|ALTER|DROP|GRANT|REVOKE|INSERT|UPDATE|DELETE|EXECUTE)\b`)
 	for _, migration := range loadMigrations(t) {
 		for _, serverMajor := range []int{16, 17, 18} {
 			before, after, isUnchanged := strings.Cut(mustRender(t, migration, serverMajor), migration.SQL)
 			if !isUnchanged {
 				t.Fatalf("%03d for %d: the body was changed", migration.Version, serverMajor)
 			}
-			if want := strings.Replace(wantBefore, "FILE", fmt.Sprintf("%03d_%s", migration.Version, migration.Name), 1); before != want {
+			if !strings.HasPrefix(before, "-- Checks before anything is changed") || !strings.HasSuffix(before, "END $$;\n-- The migration.\n") || changesSomething.MatchString(before) {
 				t.Errorf("%03d for %d: want only the checks before the body, got %s", migration.Version, serverMajor, before)
+			}
+			// In this order: what needs no lock, the lock, the ledger.
+			position := -1
+			for _, check := range []string{"server_version_num", "is_in_transaction', true", "pg_advisory_xact_lock(8099553979705483629)", "FROM engram.schema_migration"} {
+				next := strings.Index(before, check)
+				if next <= position {
+					t.Errorf("%03d for %d: %q is missing or out of order", migration.Version, serverMajor, check)
+				}
+				position = next
 			}
 			if !strings.HasPrefix(after, "\n-- The ledger entry") || !strings.Contains(after, "INSERT INTO engram.schema_migration") || !strings.Contains(after, "'"+migration.Name+"'") || !strings.Contains(after, "'"+migration.Checksum+"'") {
 				t.Errorf("%03d for %d: the ledger entry is incomplete: %s", migration.Version, serverMajor, after)

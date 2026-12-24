@@ -220,8 +220,8 @@ func TestExportedFilesInstallAndTheGoInstallerAgrees(t *testing.T) {
 		if err := pgx.BeginFunc(ctx, installer, func(tx pgx.Tx) error {
 			_, err := tx.Conn().PgConn().Exec(ctx, rendered).ReadAll()
 			return err
-		}); err == nil {
-			t.Errorf("%03d was applied twice", migration.Version)
+		}); !isSQLState(err, "PE008") {
+			t.Errorf("%03d a second time: want PE008, got %v", migration.Version, err)
 		}
 	}
 	after := schemaRights(t, ctx, adminDSN)

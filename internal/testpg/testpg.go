@@ -146,9 +146,8 @@ func (c ClusterInfo) SupportsDeviceLogins() bool { return c.Major >= 16 }
 const InstallerLoginName = "pge_test_installer"
 
 // AsInstaller lets the installer login create schemas in the database, the
-// least it needs, and calls install with its DSN. Roles belong to the whole
-// server, so one installation at a time runs on a cluster, whichever test
-// process starts it.
+// least it needs, and calls install with its DSN. Test processes run side by
+// side, so a lock covers creating the login, not the installation.
 func AsInstaller(t testing.TB, cluster ClusterInfo, databaseName string, install func(installerDSN string)) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -168,6 +167,7 @@ func AsInstaller(t testing.TB, cluster ClusterInfo, databaseName string, install
 			t.Fatalf("prepare the installer login: %v", err)
 		}
 	}
+	maintenanceConnection.Close(ctx)
 	install(cluster.DSN(InstallerLoginName, cluster.Password, databaseName, "disable"))
 }
 

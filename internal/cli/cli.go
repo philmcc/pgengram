@@ -164,6 +164,8 @@ func describe(err error) (code, message, fixSuggestion string) {
 		return "credential_unusable", err.Error(), "Store remote credentials in the OS credential manager."
 	case errors.Is(err, migrate.ErrInstallerCapability):
 		return "installer_capability", err.Error(), "Connect as the database owner role with CREATEROLE (no superuser needed) and CREATE on the database."
+	case errors.Is(err, migrate.ErrMissingMigration):
+		return "schema_incomplete", err.Error(), "Nothing was changed. Do not apply the missing migration now: a later one may have replaced part of it. Restore a backup from before the later one was applied, then apply every migration in order."
 	case errors.Is(err, migrate.ErrSchemaMismatch):
 		return "schema_mismatch", err.Error(), "Do not edit applied migrations. Use a pgengram version that matches this database."
 	}

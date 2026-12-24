@@ -365,3 +365,116 @@ func TestAFileAppliedWithoutATransactionChangesNothing(t *testing.T) {
 		t.Error("a file applied without a transaction was recorded")
 	}
 }
+
+// applyRendered applies one rendered file in a transaction of its own.
+func applyRendered(t testing.TB, ctx context.Context, connection *pgx.Conn, migration migrate.Migration, serverMajor int) error {
+	t.Helper()
+	rendered, err := migrate.Render(migration, serverMajor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pgx.BeginFunc(ctx, connection, func(tx pgx.Tx) error {
+		_, err := tx.Conn().PgConn().Exec(ctx, rendered).ReadAll()
+		return err
+	})
+}
+
+func TestAFileAppliedOutOfOrderChangesNothing(t *testing.T) {
+	ctx := testContext(t)
+	cluster := testpg.Clusters(t, 1)[0]
+	_, adminDSN := testpg.NewDatabase(t, cluster)
+	connection := mustConnect(t, ctx, adminDSN)
+	migrationSet := loadedMigrations(t)
+	refuse := func(version int, want string) {
+		t.Helper()
+		if err := applyRendered(t, ctx, connection, migrationSet[version-1], cluster.Major); err == nil || !strings.Contains(err.Error(), want) || isSQLState(err, "PE008") {
+			t.Errorf("%03d: want a refusal with %q, got %v", version, want, err)
+		}
+	}
+	refuse(2, "in order")
+	for _, migration := range migrationSet[:10] {
+		if err := applyRendered(t, ctx, connection, migration, cluster.Major); err != nil {
+			t.Fatalf("%03d: %v", migration.Version, err)
+		}
+	}
+	before := schemaRights(t, ctx, adminDSN)
+	refuse(12, "in order")
+	refuse(13, "in order")
+	// A gap left by files from before this check, below and at the version.
+	mustExecAll(t, ctx, connection, `DELETE FROM engram.schema_migration WHERE migration_version = 5`)
+	refuse(5, "in order")
+	refuse(11, "in order")
+	mustExecAll(t, ctx, connection, `INSERT INTO engram.schema_migration VALUES (5, '`+migrationSet[4].Name+`', '`+migrationSet[4].Checksum+`')`)
+	// A recorded version with other contents is not "already applied".
+	changed := migrationSet[9]
+	changed.Checksum = "changed"
+	if err := applyRendered(t, ctx, connection, changed, cluster.Major); err == nil || isSQLState(err, "PE008") {
+		t.Errorf("010 with another checksum: want an error other than PE008, got %v", err)
+	}
+	if err := applyRendered(t, ctx, connection, migrationSet[9], cluster.Major); !isSQLState(err, "PE008") {
+		t.Errorf("010 again: want PE008, got %v", err)
+	}
+	if lines := differences(before, schemaRights(t, ctx, adminDSN)); len(lines) != 0 {
+		t.Errorf("a refused file changed the schema: %v", lines)
+	}
+	// An empty ledger is what an aborted first install without a transaction leaves.
+	mustExecAll(t, ctx, connection, `DELETE FROM engram.schema_migration`)
+	refuse(1, "in order")
+}
+
+// Two processes run the guide's loop at once, and one of them again later.
+func TestTwoInstallationsAtOnceBothSucceed(t *testing.T) {
+	for _, isolationLevel := range []string{"read committed", "repeatable read"} {
+		t.Run(isolationLevel+" by default", func(t *testing.T) { installTwiceAtOnce(t, isolationLevel) })
+	}
+}
+
+func installTwiceAtOnce(t *testing.T, isolationLevel string) {
+	ctx := testContext(t)
+	cluster := testpg.Clusters(t, 3)[2]
+	databaseName, adminDSN := testpg.NewDatabase(t, cluster)
+	mustExecAll(t, ctx, mustConnect(t, ctx, adminDSN), "ALTER DATABASE "+databaseName+" SET default_transaction_isolation = '"+isolationLevel+"'")
+	directory := "/tmp/" + databaseName
+	mustRunScript(t, cluster, "mkdir "+directory)
+	t.Cleanup(func() { mustRunScript(t, cluster, "rm -r "+directory) })
+	if output, err := exec.Command("docker", "cp", testpg.MustExportFiles(t), cluster.Name+":"+directory+"/pgengram-schema").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	loop := "cd " + directory + "\n" + schemaLoop(t, cluster.Major)
+	database := containerDSN(testpg.InstallerLoginName, databaseName)
+	assertInstalled := func() {
+		t.Helper()
+		var versions int
+		if err := mustConnect(t, ctx, adminDSN).QueryRow(ctx, `SELECT count(*) FROM engram.schema_migration`).Scan(&versions); err != nil || versions != len(loadedMigrations(t)) {
+			t.Errorf("want %d versions, got %d err=%v", len(loadedMigrations(t)), versions, err)
+		}
+	}
+	testpg.AsInstaller(t, cluster, databaseName, func(string) {
+		type result struct {
+			output string
+			err    error
+		}
+		results := make(chan result, 2)
+		for range 2 {
+			go func() {
+				output, err := scriptInContainer(cluster, loop, database)
+				results <- result{output, err}
+			}()
+		}
+		for range 2 {
+			if installed := <-results; installed.err != nil {
+				t.Errorf("%v: %s", installed.err, installed.output)
+			}
+		}
+		assertInstalled()
+		mustRunScript(t, cluster, loop, database)
+		assertInstalled()
+	})
+
+	// The lock is the Go installer's, and lock_timeout limits the wait for it.
+	holder := mustConnect(t, ctx, adminDSN)
+	mustExecAll(t, ctx, holder, `SELECT pg_advisory_lock(8099553979705483629)`)
+	if output, err := scriptInContainer(cluster, loop, database, "PGOPTIONS=-c lock_timeout=300ms"); err == nil || !strings.Contains(output, "55P03") {
+		t.Errorf("want a lock timeout while the lock is held, got err=%v %s", err, output)
+	}
+}

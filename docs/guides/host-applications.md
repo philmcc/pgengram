@@ -55,7 +55,9 @@ script. On PostgreSQL 16 and later:
 ```sh
 for file in pgengram-schema/[0-9]*.sql; do
   case "$file" in *.pg14.sql) continue ;; esac
-  psql -v ON_ERROR_STOP=1 --single-transaction -f "$file" "$DATABASE" || exit 1
+  output=$(psql -v ON_ERROR_STOP=1 -v VERBOSITY=verbose --single-transaction -f "$file" "$DATABASE" 2>&1) && continue
+  case "$output" in *" PE008: "*) continue ;; esac   # applied before
+  echo "$output" >&2; exit 1
 done
 ```
 
@@ -63,7 +65,9 @@ On PostgreSQL 14 and 15:
 
 ```sh
 for file in pgengram-schema/[0-9]*.pg14.sql; do
-  psql -v ON_ERROR_STOP=1 --single-transaction -f "$file" "$DATABASE" || exit 1
+  output=$(psql -v ON_ERROR_STOP=1 -v VERBOSITY=verbose --single-transaction -f "$file" "$DATABASE" 2>&1) && continue
+  case "$output" in *" PE008: "*) continue ;; esac   # applied before
+  echo "$output" >&2; exit 1
 done
 ```
 
@@ -72,6 +76,14 @@ LOCAL ROLE`, which does nothing outside a transaction, so the objects would
 belong to the wrong role. With both options, a file that is applied in the wrong
 way or on the wrong server version stops before it changes anything, and any
 other failure undoes the whole file: correct the cause and apply it again.
+
+A file that is already applied stops with SQLSTATE `PE008`, which the loops skip,
+so they can be run again and by two processes at once. A file that would leave a
+gap is refused. Each file waits for the advisory lock `8099553979705483629`,
+which `pgengram init` uses too, and holds it until its transaction ends. Do not
+hold that lock in another session while you run the files, for example in your
+own upgrade tool: the two would wait for each other. To limit any such wait, set
+`PGOPTIONS='-c lock_timeout=30s'`.
 
 If a very first install was started without them and left something behind, drop
 the `engram` schemas it created and start again. Do that only when no record was
@@ -96,18 +108,17 @@ the five roles `WITH ADMIN OPTION`.
 
 ## Upgrade
 
-Each file records itself. Export the new version into a new directory, and apply
-the files with a higher number than this, as the same installing role:
+Take a backup first: there are no down migrations. Then export the new version
+into a new directory and run the same loop, as the same installing role. It skips
+what is applied. Each file records itself; this is the version you have:
 
 ```sql
 SELECT max(migration_version) FROM engram.schema_migration;
 ```
 
-Stop at the first file that fails. A file that was applied before fails and
-changes nothing. There are no down migrations: take a backup first. If an
-upgrade was applied without `--single-transaction` and left something behind,
-restore that backup. Never drop the schemas to try again: that deletes every
-record.
+If an upgrade was applied without `--single-transaction` and left something
+behind, restore that backup. Never drop the schemas to try again: that deletes
+every record.
 
 On PostgreSQL 16 and later, `pgengram init` accepts a database installed from
 the `.sql` files, and the other way round. It is not for a database that came
@@ -153,7 +164,7 @@ init` on it. For device and agent logins, use a new database.
 
 | Function | Does |
 |---|---|
-| `engram_host.ensure_workspace(key, title)` | finds or creates the workspace for your key |
+| `engram_host.ensure_workspace(key, title)` | finds or creates the workspace for your key; the title is used only on creation, and may be null for a key that exists |
 | `engram_host.call(key, person, operation, input)` | runs one operation for a person, who is created on first use |
 | `engram_host.erase(key, 'case' or 'claim', id)` | removes one record for good |
 | `engram_host.export(key)` | returns every record, one JSON object per row |
@@ -164,7 +175,8 @@ Keys are 1 to 400 characters, compared exactly. Operations are `open_case`,
 Errors have their own SQLSTATE: `PE001` the person's access was revoked,
 `PE004` no such workspace or record, `PE005` the record changed since it was
 read (the detail has the current revision), `PE006` invalid input. An unknown
-id and an id of another workspace get the same answer.
+id and an id of another workspace get the same answer. `PE008` comes only from
+the schema files: this one is already applied.
 
 ## Put a function of your own in front
 
@@ -194,6 +206,9 @@ GRANT EXECUTE ON FUNCTION app.team_memory(bigint, text, jsonb) TO app_user;
 
 - Build the keys from ids that never change and are never given to somebody else.
 - Always fix `search_path`, with `pg_temp` last.
+- Keep the function VOLATILE, the default, also for reads, and call it in a
+  read-write transaction. Every call writes, and some tools run a STABLE
+  function in a read-only transaction. A standby cannot serve it.
 - Do not offer a function that takes the workspace key or the person from the
   user.
 
@@ -213,6 +228,9 @@ GRANT EXECUTE ON FUNCTION app.team_memory(bigint, text, jsonb) TO app_user;
 - **Split large batches.** Calls in one transaction get slower as it grows: in
   one measurement 500 reads took 0.2 seconds, 2,000 took 1.1 and 5,000 took 6.3.
   Commit every few hundred calls.
+- **Avoid long transactions elsewhere in the database.** Each call leaves a dead
+  row in `engram.host_scope`, and PostgreSQL cannot clean those up while an older
+  transaction is open, so the table grows until it ends.
 - Writes carry a `request_id`. Repeating one with the same id, for the same
   person, returns the first result and writes nothing, so a failed transaction
   can be repeated safely.
@@ -228,8 +246,9 @@ restoring an older backup, apply the ledger as described in
 and 15 use the SQL functions `engram_admin.erasure_ledger()` and
 `engram_admin.reapply_erasures(jsonb)`, as the installing role.
 
-People stay when their records are erased, and their name is their key, or the
-start of a long one. If a key is personal data, use an opaque id as the key.
+There is no function to remove a workspace or a person. People stay when their
+records are erased, and their name is their key, or the start of a long one. If
+a key is personal data, use an opaque id as the key.
 
 `export` returns the records of one workspace as clear text. The workspace key
 and the table that connects keys to people are not in it. There is no import.

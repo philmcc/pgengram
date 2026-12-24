@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -80,6 +81,36 @@ func TestApplyIsIdempotentAndRefusesModifiedOrNewerSchemas(t *testing.T) {
 	tampered[0].Checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 	if _, err := migrate.Apply(ctx, conn, tampered); !errors.Is(err, migrate.ErrSchemaMismatch) {
 		t.Fatalf("tampered checksum should be refused, got %v", err)
+	}
+}
+
+// A later migration may have replaced what the missing one defines, so
+// applying the missing one last would bring the older definition back.
+func TestApplyRefusesAMissingVersionBelowAnAppliedOne(t *testing.T) {
+	cluster := testpg.Clusters(t, 1)[0]
+	_, adminDSN := testpg.NewDatabase(t, cluster)
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	migrationSet, err := migrate.Load(migrations.Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrate.Apply(ctx, conn, migrationSet[:10]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM engram.schema_migration WHERE migration_version = 7`); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := migrate.Apply(ctx, conn, migrationSet)
+	if !errors.Is(err, migrate.ErrMissingMigration) || !strings.Contains(err.Error(), "007") || len(applied) != 0 {
+		t.Errorf("want a refusal that names 007 and nothing applied, got %v err=%v", applied, err)
+	}
+	if err := migrate.VerifyCurrent(ctx, conn, migrationSet[:10]); !errors.Is(err, migrate.ErrMissingMigration) {
+		t.Errorf("verify current: want the same refusal, got %v", err)
 	}
 }
 

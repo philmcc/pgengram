@@ -27,14 +27,11 @@ The installing role needs no superuser right. It must
 - have INHERIT, which is the default. The files for 14 and 15 cannot grant it
   with the membership, so a role with NOINHERIT cannot administer pgengram.
 
-Each file records itself in `engram.schema_migration`. To upgrade, apply the
-files with a higher version than
-
-    SELECT max(migration_version) FROM engram.schema_migration;
-
-A file that was applied before fails and changes nothing. Take a backup before
-an upgrade: it is the only way back. Never drop the schemas to try again, which
-deletes every record.
+Each file records itself in `engram.schema_migration`. One that is applied
+already stops with SQLSTATE `PE008` and changes nothing, so a script can treat
+that as done and go on; the guide has such a loop. A file that would leave a gap
+is refused. Take a backup before an upgrade: it is the only way back. Never drop
+the schemas to try again, which deletes every record.
 
 A database that moved from PostgreSQL 14 or 15 to a later version takes the
 `.sql` files from then on, and stays for a host application only. The guide has

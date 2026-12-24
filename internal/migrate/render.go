@@ -58,20 +58,51 @@ func Render(migration Migration, serverMajor int) (string, error) {
 			}
 		}
 	}
-	return fmt.Sprintf(checksBefore, wrongServer, advice) + body +
+	return fmt.Sprintf(checksBefore, wrongServer, advice, advisoryLockKey, migration.Version, baseName, migration.Checksum) + body +
 		fmt.Sprintf(ledgerEntry, baseName, migration.Version, migration.Name, migration.Checksum), nil
 }
 
 const (
 	// checksBefore uses that SET LOCAL has no effect outside a transaction.
-	checksBefore = `-- Checks before anything is changed: the server version, and one transaction.
+	// READ COMMITTED lets it see what another installer committed while it
+	// waited for the lock.
+	checksBefore = `-- Checks before anything is changed: the server version, one transaction, no
+-- other installer at work, and every earlier file applied.
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 SET LOCAL pgengram.is_in_transaction = 'yes';
-DO $$ BEGIN
-  IF pg_catalog.current_setting('server_version_num')::integer %s THEN
-    RAISE EXCEPTION 'pgengram: this file %s';
+DO $$
+DECLARE
+  has_ledger boolean;
+  recorded_checksum text;
+  is_next boolean;
+BEGIN
+  IF pg_catalog.current_setting('server_version_num')::integer %[1]s THEN
+    RAISE EXCEPTION 'pgengram: this file %[2]s';
   END IF;
   IF pg_catalog.current_setting('pgengram.is_in_transaction', true) IS DISTINCT FROM 'yes' THEN
     RAISE EXCEPTION 'pgengram: apply this file in one transaction, with psql --single-transaction';
+  END IF;
+
+  -- The lock of the pgengram installer, held until this transaction ends.
+  PERFORM pg_catalog.pg_advisory_xact_lock(%[3]d);
+
+  SELECT count(*) > 0 INTO has_ledger
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'engram' AND c.relname = 'schema_migration';
+  is_next := NOT has_ledger AND %[4]d = 1;
+  IF has_ledger THEN
+    SET LOCAL ROLE pgengram_owner;
+    SELECT m.migration_checksum INTO recorded_checksum FROM engram.schema_migration m WHERE m.migration_version = %[4]d;
+    IF recorded_checksum = '%[6]s' THEN
+      RAISE EXCEPTION 'pgengram: %[5]s is already applied' USING ERRCODE = 'PE008';
+    ELSIF recorded_checksum IS NOT NULL THEN
+      RAISE EXCEPTION 'pgengram: version %[4]d is already applied, with other contents than %[5]s';
+    END IF;
+    SELECT count(*) = %[4]d - 1 AND max(m.migration_version) = %[4]d - 1 INTO is_next FROM engram.schema_migration m;
+    RESET ROLE;
+  END IF;
+  IF is_next IS NOT TRUE THEN
+    RAISE EXCEPTION 'pgengram: apply the files in order: %[5]s must directly follow the versions already applied, with none missing';
   END IF;
 END $$;
 -- The migration.

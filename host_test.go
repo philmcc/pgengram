@@ -46,6 +46,10 @@ func TestEnsureWorkspaceIsIdempotentAndCreatesADeploymentOnce(t *testing.T) {
 	if repeatedID, err := ensureWorkspace(ctx, hostPool, "team-1", "Team, renamed"); err != nil || repeatedID != firstID {
 		t.Fatalf("repeat call: want %s, got %s err=%v", firstID, repeatedID, err)
 	}
+	// Without a title it only finds, for a caller that knows the key exists.
+	if repeatedID, err := ensureWorkspace(ctx, hostPool, "team-1", nil); err != nil || repeatedID != firstID {
+		t.Fatalf("an existing key without a title: want %s, got %s err=%v", firstID, repeatedID, err)
+	}
 	// A title is a label: another key with the same one, at its full length, is another workspace.
 	longTitle := strings.Repeat("é", 300)
 	secondID, err := ensureWorkspace(ctx, hostPool, "team-2", longTitle)

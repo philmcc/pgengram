@@ -485,13 +485,16 @@ BEGIN
   IF p_workspace_key IS NULL OR pg_catalog.length(p_workspace_key) NOT BETWEEN 1 AND 400 THEN
     RAISE EXCEPTION 'pgengram: workspace key must be 1 to 400 characters' USING ERRCODE = 'PE006';
   END IF;
-  IF p_workspace_title IS NULL OR pg_catalog.length(p_workspace_title) NOT BETWEEN 1 AND 300 THEN
+  IF pg_catalog.length(p_workspace_title) NOT BETWEEN 1 AND 300 THEN
     RAISE EXCEPTION 'pgengram: workspace title must be 1 to 300 characters' USING ERRCODE = 'PE006';
   END IF;
 
   SELECT hw.workspace_id INTO found_workspace_id FROM engram.host_workspace hw WHERE hw.workspace_key = p_workspace_key;
   IF FOUND THEN
     RETURN found_workspace_id;
+  END IF;
+  IF p_workspace_title IS NULL THEN
+    RAISE EXCEPTION 'pgengram: a new workspace needs a title' USING ERRCODE = 'PE006';
   END IF;
 
   -- One creator at a time, for every key, because the first also creates the
@@ -515,7 +518,7 @@ BEGIN
           engram_admin.register_device(found_workspace_id, 'host', false));
   RETURN found_workspace_id;
 END $$;
-COMMENT ON FUNCTION engram_host.ensure_workspace(text, text) IS 'The workspace for a host application''s key, created on first use as a restricted workspace with one project and one device. Creates the deployment, in standard mode, when there is none. The title is used only on creation. PE006 for a key outside 1 to 400 characters or a title outside 1 to 300.';
+COMMENT ON FUNCTION engram_host.ensure_workspace(text, text) IS 'The workspace for a host application''s key, created on first use as a restricted workspace with one project and one device. Creates the deployment, in standard mode, when there is none. The title is used only on creation and may be null for a key that exists. PE006 for a key outside 1 to 400 characters or a title outside 1 to 300.';
 
 -- Runs with the rights of its caller, so it is of use to pgengram_admin only.
 CREATE FUNCTION engram._host_principal(p_workspace_id uuid, p_project_id uuid, p_principal_key text)
