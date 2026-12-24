@@ -604,11 +604,21 @@ func TestCatalogueInvariantsNoPublicExecuteFixedSearchPathForcedRLSAndSafeRuntim
 		SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 		 WHERE n.nspname = 'engram_host' AND NOT (p.prosecdef AND pg_get_userbyid(p.proowner) = 'pgengram_admin')`)
 	assertEmpty("host functions executable by any role but pgengram_host and their owner", `
-		SELECT p.oid::regprocedure::text || ' by ' || r.rolname
+		SELECT p.oid::regprocedure::text || ' by ' || CASE acl.grantee WHEN 0 THEN 'PUBLIC' ELSE acl.grantee::regrole::text END
 		  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-		 CROSS JOIN pg_roles r
-		 WHERE n.nspname = 'engram_host' AND r.rolname IN ('pgengram_runtime', 'pgengram_exec', $1)
-		   AND has_function_privilege(r.oid, p.oid, 'EXECUTE')`, login.LoginName)
+		 CROSS JOIN aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS acl
+		 WHERE n.nspname = 'engram_host' AND acl.grantee NOT IN (p.proowner, 'pgengram_host'::regrole)`)
+	// The rule that ties a scope row to its transaction is written twice, and
+	// either copy alone still refuses, so no behaviour shows one losing a condition.
+	assertEmpty("copies of the host scope rule that lack a condition", `
+		SELECT rule.place || ' lacks ' || condition.required
+		  FROM (VALUES ('the host_scope policy', (SELECT pg_get_expr(polqual, polrelid) FROM pg_policy
+		                                           WHERE polrelid = 'engram.host_scope'::regclass AND polname = 'exec_read')),
+		               ('_active_scope', (SELECT regexp_replace(prosrc, '--[^\n]*', '', 'g') FROM pg_proc
+		                                   WHERE oid = 'engram._active_scope()'::regprocedure))) AS rule(place, body)
+		 CROSS JOIN (VALUES ('backend_pid=pg_backend_pid()'), ('transaction_id=pg_current_xact_id_if_assigned()'),
+		                    ('server_started_at=pg_postmaster_start_time()')) AS condition(required)
+		 WHERE position(condition.required IN regexp_replace(coalesce(rule.body, ''), 'pg_catalog\.|\s', '', 'g')) = 0`)
 	assertEmpty("privileges of pgengram_host outside engram_host", `
 		SELECT 'function ' || p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 		 WHERE n.nspname IN ('engram', 'engram_admin') AND has_function_privilege('pgengram_host', p.oid, 'EXECUTE')

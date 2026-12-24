@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -219,6 +220,11 @@ func TestOnlyTheHostRoleCanCallEngramHost(t *testing.T) {
 		"device login": deployment.MustLogin(t, scope, deviceID, "claude-code", "read", "write", "verify").Pool,
 		"agent login":  deployment.MustAgentLogin(t, workspaceID, deviceID, "claude-code").Pool,
 		"plain login":  deployment.MustPlainLogin(t),
+	}
+	// These logins may look into the schema, so the right to execute each
+	// function is the only rule left to refuse them.
+	for _, pool := range refusedPools {
+		mustAdminExec(t, ctx, deployment, "GRANT USAGE ON SCHEMA engram_host TO "+pgx.Identifier{pool.Config().ConnConfig.User}.Sanitize())
 	}
 	hostPool := deployment.MustHostLogin(t)
 	for _, call := range calls {
@@ -521,7 +527,7 @@ func TestConcurrentFirstCallsCreateOnePerson(t *testing.T) {
 			t.Fatalf("the second call must wait for the first, got %v", err)
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
-		default:
+		case <-time.After(5 * time.Millisecond):
 		}
 	}
 	if err := first.Commit(ctx); err != nil {
@@ -752,12 +758,10 @@ func TestHostStaleRevisionAndRepeatedRequest(t *testing.T) {
 	}
 }
 
-func TestUnprivilegedLoginReachesHostCallsOnlyThroughAWrapper(t *testing.T) {
-	ctx := testContext(t)
-	deployment, hostPool := newHostDatabase(t, ctx, "team")
-	plainPool := deployment.MustPlainLogin(t)
-	plainLogin := plainPool.Config().ConnConfig.User
-	// The host application's own function decides who the caller is.
+// mustCreateWrapper creates app.memory, the host application's own function,
+// which decides the workspace and the person and is open to every login.
+func mustCreateWrapper(t testing.TB, ctx context.Context, deployment *testpg.Deployment, hostPool *pgxpool.Pool) {
+	t.Helper()
 	mustAdminExec(t, ctx, deployment, "CREATE SCHEMA app AUTHORIZATION "+hostPool.Config().ConnConfig.User, "GRANT USAGE ON SCHEMA app TO PUBLIC")
 	if _, err := hostPool.Exec(ctx, `
 		CREATE FUNCTION app.memory(p_operation text, p_input jsonb) RETURNS jsonb
@@ -765,6 +769,14 @@ func TestUnprivilegedLoginReachesHostCallsOnlyThroughAWrapper(t *testing.T) {
 		AS $$ SELECT engram_host.call('team', 'person ' || session_user, p_operation, p_input) $$`); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestUnprivilegedLoginReachesHostCallsOnlyThroughAWrapper(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	plainPool := deployment.MustPlainLogin(t)
+	plainLogin := plainPool.Config().ConnConfig.User
+	mustCreateWrapper(t, ctx, deployment, hostPool)
 	var caseID, actor string
 	if err := plainPool.QueryRow(ctx, `SELECT app.memory('open_case', jsonb_build_object('request_id', gen_random_uuid(), 'title', 'Case')) ->> 'case_id'`).Scan(&caseID); err != nil {
 		t.Fatalf("through the wrapper: %v", err)
@@ -788,4 +800,47 @@ func TestUnprivilegedLoginReachesHostCallsOnlyThroughAWrapper(t *testing.T) {
 		t.Errorf("a device login through the wrapper: want PE001, got %v", err)
 	}
 	mustOpenCase(t, ctx, clientFor(t, deployment, device), "Its own project still works")
+}
+
+func TestAgentLoginThroughAWrapperGetsTheHostScopeOnly(t *testing.T) {
+	ctx := testContext(t)
+	deployment := standardDeployment(t)
+	hostPool := deployment.MustHostLogin(t)
+	if _, err := ensureWorkspace(ctx, hostPool, "team", "Team"); err != nil {
+		t.Fatal(err)
+	}
+	mustCreateWrapper(t, ctx, deployment, hostPool)
+	agent := newAgentFixture(t, deployment, "personal", "claude-code")
+	ownProject, ownProjectID := agent.mustEnrol(t, "own")
+	ownCanary, hostCanary := canary("own"), canary("host")
+	ownCase := mustOpenCase(t, ctx, ownProject, ownCanary)
+
+	// The agent names its own project first, by hand and by a call of its own.
+	tx := mustBegin(t, ctx, agent.Login.Pool)
+	readOwnCase := func() {
+		t.Helper()
+		var output string
+		if err := tx.QueryRow(ctx, `SELECT engram.get_case($1::uuid, $2::uuid, jsonb_build_object('case_id', $3::text))::text`,
+			deployment.DeploymentID, ownProjectID, ownCase.CaseID).Scan(&output); err != nil || !strings.Contains(output, ownCanary) {
+			t.Fatalf("the agent's own project must work beside the wrapper: %s err=%v", output, err)
+		}
+	}
+	readOwnCase()
+	if _, err := tx.Exec(ctx, `SELECT set_config('engram.pinned_project', $1, true), set_config('engram.cross_project_read', 'on', true)`, ownProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT app.memory('open_case', jsonb_build_object('request_id', gen_random_uuid(), 'title', $1::text))`, hostCanary); err != nil {
+		t.Fatalf("an agent login through the wrapper: %v", err)
+	}
+	var history string
+	if err := tx.QueryRow(ctx, `SELECT app.memory('get_timeline', '{}')::text`).Scan(&history); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(history, hostCanary) || !strings.Contains(history, "person "+agent.Login.LoginName) || strings.Contains(history, ownCanary) {
+		t.Errorf("want the stated workspace and person only, got %s", history)
+	}
+	if err := inSavepoint(ctx, tx, `SELECT app.memory('get_case', jsonb_build_object('case_id', $1::text))`, ownCase.CaseID); !isSQLState(err, "PE004") {
+		t.Errorf("the agent's own case through the wrapper: want PE004, got %v", err)
+	}
+	readOwnCase()
 }

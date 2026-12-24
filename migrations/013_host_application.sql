@@ -189,8 +189,10 @@ BEGIN
 
   -- A call by a host application: the one row that engram_host.call wrote in
   -- this very transaction and removes before it returns. See host_scope. No
-  -- setting takes part in this branch.
-  RETURN QUERY
+  -- setting takes part in this branch. Writing the row gave the transaction an
+  -- id, so a transaction without one, such as a device's read, has no row.
+  IF pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL THEN
+    RETURN QUERY
   SELECT hs.workspace_id, hs.project_id, hs.principal_id, hs.device_id,
          ge.capabilities, dv.allows_borrowed_reads, ws.workspace_policy
     FROM engram.host_scope hs
@@ -203,6 +205,7 @@ BEGIN
      AND hs.server_started_at = pg_catalog.pg_postmaster_start_time()
      AND dv.revoked_at IS NULL
      AND ge.revoked_at IS NULL AND (ge.expires_at IS NULL OR ge.expires_at > pg_catalog.now());
+  END IF;
 END $$;
 COMMENT ON FUNCTION engram._active_scope() IS 'The single active scope of the authenticated login, or no row. A per-project login has its one project. An agent login has the pinned project, when it is automatic, in its workspace and granted to its principal, in a standard deployment. During a cross-project call (engram.cross_project_read) an ungranted automatic project of a personal workspace that allows it is admitted for reading only. During engram_host.call, the workspace and person that call states.';
 
@@ -351,7 +354,7 @@ BEGIN
   PERFORM pg_catalog.set_config('engram.pinned_project', '', true);
   RETURN result;
 END $$;
-COMMENT ON FUNCTION engram_host.call(text, text, text, jsonb) IS 'Runs one operation (open_case, checkpoint, record_claim, revise_claim, get_case or get_timeline) in the workspace of a key, as the stated person, who is created on first use. Input, result and errors are those of the operation. Needs a read-write transaction, reads included. PE004 for an unknown workspace key, PE006 for an unknown operation or a person key outside 1 to 400 characters, PE001 for a revoked person or a login that has a pgengram scope of its own.';
+COMMENT ON FUNCTION engram_host.call(text, text, text, jsonb) IS 'Runs one operation (open_case, checkpoint, record_claim, revise_claim, get_case or get_timeline) in the workspace of a key, as the stated person, who is created on first use. Input, result and errors are those of the operation. Needs a read-write transaction, reads included. PE004 for an unknown workspace key, PE006 for an unknown operation or a person key outside 1 to 400 characters, PE001 for a revoked person, and for a device login with a project of its own that reaches this through a function of the host application, because it would have two scopes. An agent login has a scope only in the project its own call names, so here it has the stated one alone.';
 
 GRANT EXECUTE ON FUNCTION engram_host.ensure_workspace(text, text), engram_host.call(text, text, text, jsonb) TO pgengram_host;
 
