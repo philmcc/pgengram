@@ -1,6 +1,8 @@
 -- pgengram 013: workspaces for a host application.
 --   engram_host.ensure_workspace   find or create the workspace for a key
 --   engram_host.call               one operation on behalf of a stated person
+--   engram_host.erase              remove one case or claim of a workspace
+--   engram_host.export             every stored record of a workspace
 --
 -- A host application keeps pgengram inside its own database and decides who
 -- its people are. It names a workspace by a key of its own choosing. Its
@@ -209,6 +211,60 @@ BEGIN
 END $$;
 COMMENT ON FUNCTION engram._active_scope() IS 'The single active scope of the authenticated login, or no row. A per-project login has its one project. An agent login has the pinned project, when it is automatic, in its workspace and granted to its principal, in a standard deployment. During a cross-project call (engram.cross_project_read) an ungranted automatic project of a personal workspace that allows it is admitted for reading only. During engram_host.call, the workspace and person that call states.';
 
+-- Erasing left the commit, branch and paths that a caller reported with an
+-- erased event: on the event itself where it is blanked in place, and on the
+-- revision with which an erased case ruled out a claim that stays.
+GRANT UPDATE (source_commit, source_branch) ON engram.case_event TO pgengram_admin;
+GRANT UPDATE (source_commit, source_branch, source_paths) ON engram.claim_revision TO pgengram_admin;
+
+-- As in 007, with the two updates of provenance added. Erasing and applying
+-- the ledger after a restore both come through here.
+CREATE OR REPLACE FUNCTION engram_admin._erase_any(p_workspace_id uuid, p_project_id uuid, p_target_kind text, p_target_id uuid, p_strict boolean)
+RETURNS jsonb
+LANGUAGE plpgsql SET search_path = pg_catalog, engram, pg_temp AS $$
+DECLARE
+  outcome jsonb;
+  session_outcome jsonb;
+BEGIN
+  IF p_target_kind = 'session' THEN
+    IF NOT EXISTS (SELECT 1 FROM engram.agent_session s
+                    WHERE s.workspace_id = p_workspace_id AND s.project_id = p_project_id AND s.session_id = p_target_id) THEN
+      IF p_strict THEN
+        RAISE EXCEPTION 'pgengram: nothing with that id in that project' USING ERRCODE = 'PE004';
+      END IF;
+      RETURN pg_catalog.jsonb_build_object('found', false);
+    END IF;
+    outcome := pg_catalog.jsonb_build_object('found', true,
+                 'removed', engram_admin._erase_sessions(p_workspace_id, p_project_id, p_target_id));
+  ELSE
+    IF p_target_kind = 'case' THEN
+      -- Before the events go, because they name the revisions. The lock, which
+      -- _erase takes as well, keeps another event from being added meanwhile.
+      PERFORM 1 FROM engram.work_case wc
+        WHERE wc.workspace_id = p_workspace_id AND wc.project_id = p_project_id AND wc.case_id = p_target_id FOR UPDATE;
+      UPDATE engram.claim_revision cr
+         SET source_commit = NULL, source_branch = NULL, source_paths = '{}'::text[]
+       WHERE cr.workspace_id = p_workspace_id AND cr.project_id = p_project_id
+         AND (cr.request_id, cr.source_actor_principal_id) IN
+             (SELECT ce.request_id, ce.actor_principal_id FROM engram.case_event ce
+               WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id AND ce.case_id = p_target_id);
+    END IF;
+    outcome := engram_admin._erase(p_workspace_id, p_project_id, p_target_kind, p_target_id, p_strict);
+    IF p_target_kind = 'project' AND (outcome ->> 'found')::boolean THEN
+      session_outcome := engram_admin._erase_sessions(p_workspace_id, p_project_id, NULL);
+      outcome := pg_catalog.jsonb_set(outcome, '{removed}', coalesce(outcome -> 'removed', '{}'::jsonb) || session_outcome);
+    END IF;
+  END IF;
+  -- Only blanking writes this payload, so it finds the blanked events, those
+  -- of earlier erasures included.
+  UPDATE engram.case_event ce
+     SET source_commit = NULL, source_branch = NULL
+   WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id
+     AND ce.payload = pg_catalog.jsonb_build_object('erased', true)
+     AND (ce.source_commit IS NOT NULL OR ce.source_branch IS NOT NULL);
+  RETURN outcome;
+END $$;
+
 GRANT USAGE, CREATE ON SCHEMA engram_host TO pgengram_admin;
 GRANT CREATE ON SCHEMA engram TO pgengram_admin;
 RESET ROLE;
@@ -356,7 +412,52 @@ BEGIN
 END $$;
 COMMENT ON FUNCTION engram_host.call(text, text, text, jsonb) IS 'Runs one operation (open_case, checkpoint, record_claim, revise_claim, get_case or get_timeline) in the workspace of a key, as the stated person, who is created on first use. Input, result and errors are those of the operation. Needs a read-write transaction, reads included. PE004 for an unknown workspace key, PE006 for an unknown operation or a person key outside 1 to 400 characters, PE001 for a revoked person, and for a device login with a project of its own that reaches this through a function of the host application, because it would have two scopes. An agent login has a scope only in the project its own call names, so here it has the stated one alone.';
 
-GRANT EXECUTE ON FUNCTION engram_host.ensure_workspace(text, text), engram_host.call(text, text, text, jsonb) TO pgengram_host;
+-- The host application's own workspaces are the only ones it can erase from or
+-- export. Both functions take the project from the key and pass it to the
+-- owner's functions of 006 and 007, which stay inside the project they are given.
+CREATE FUNCTION engram_host.erase(p_workspace_key text, p_target_kind text, p_target_id uuid)
+RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, engram, pg_temp AS $$
+DECLARE
+  target engram.host_workspace;
+BEGIN
+  IF p_target_kind IS NULL OR p_target_kind NOT IN ('case', 'claim') THEN
+    RAISE EXCEPTION 'pgengram: target kind must be case or claim' USING ERRCODE = 'PE006';
+  END IF;
+  -- One lookup and one refusal, so that an unknown key, an unknown id and an
+  -- id of another workspace cannot be told apart.
+  SELECT hw.* INTO target
+    FROM engram.host_workspace hw
+   WHERE hw.workspace_key = p_workspace_key
+     AND CASE p_target_kind
+           WHEN 'case' THEN EXISTS (SELECT 1 FROM engram.work_case wc
+                                     WHERE wc.workspace_id = hw.workspace_id AND wc.project_id = hw.project_id AND wc.case_id = p_target_id)
+           ELSE EXISTS (SELECT 1 FROM engram.claim c
+                         WHERE c.workspace_id = hw.workspace_id AND c.project_id = hw.project_id AND c.claim_id = p_target_id)
+         END;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'pgengram: not available' USING ERRCODE = 'PE004';
+  END IF;
+  RETURN engram_admin.erase(target.workspace_id, target.project_id, p_target_kind, p_target_id);
+END $$;
+COMMENT ON FUNCTION engram_host.erase(text, text, uuid) IS 'Erases one case or claim of the workspace of a key, as engram_admin.erase does, and returns the ledger entry''s id with the row counts. Cannot be undone. The ledger keeps ids, the time and counts. People stay. PE006 for any other target kind, PE004 when the workspace key is unknown or the workspace has no such case or claim.';
+
+CREATE FUNCTION engram_host.export(p_workspace_key text)
+RETURNS SETOF jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, engram, pg_temp AS $$
+DECLARE
+  target engram.host_workspace;
+BEGIN
+  SELECT hw.* INTO target FROM engram.host_workspace hw WHERE hw.workspace_key = p_workspace_key;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'pgengram: not available' USING ERRCODE = 'PE004';
+  END IF;
+  RETURN QUERY SELECT exported.record FROM engram_admin.export_project(target.workspace_id, target.project_id) AS exported(record);
+END $$;
+COMMENT ON FUNCTION engram_host.export(text) IS 'Every stored record of the workspace of a key, one JSON object per row, as engram_admin.export_project returns them. PE004 for an unknown workspace key.';
+
+GRANT EXECUTE ON FUNCTION engram_host.ensure_workspace(text, text), engram_host.call(text, text, text, jsonb),
+                          engram_host.erase(text, text, uuid), engram_host.export(text) TO pgengram_host;
 
 RESET ROLE;
 

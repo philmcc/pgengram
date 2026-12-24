@@ -844,3 +844,425 @@ func TestAgentLoginThroughAWrapperGetsTheHostScopeOnly(t *testing.T) {
 	}
 	readOwnCase()
 }
+
+// hostErase calls engram_host.erase and returns the row counts it reports.
+func hostErase(ctx context.Context, caller rowQuerier, workspaceKey, targetKind, targetID any) (removed map[string]int, err error) {
+	var resultText string
+	if err := caller.QueryRow(ctx, `SELECT engram_host.erase($1::text, $2::text, $3::uuid)::text`, workspaceKey, targetKind, targetID).Scan(&resultText); err != nil {
+		return nil, err
+	}
+	var result struct {
+		ErasureID string         `json:"erasure_id"`
+		Removed   map[string]int `json:"removed"`
+	}
+	if err := json.Unmarshal([]byte(resultText), &result); err != nil || result.ErasureID == "" {
+		return nil, fmt.Errorf("unexpected result %s: %v", resultText, err)
+	}
+	return result.Removed, nil
+}
+
+// hostExport calls engram_host.export and returns its rows as text.
+func hostExport(ctx context.Context, pool *pgxpool.Pool, workspaceKey any) ([]string, error) {
+	rows, err := pool.Query(ctx, `SELECT record::text FROM engram_host.export($1::text) AS record`, workspaceKey)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// columnsHolding names every column of every pgengram table that holds the
+// marker, whatever its type. It asks the catalogue, so a new table or column
+// is covered without a change here.
+func columnsHolding(t testing.TB, ctx context.Context, caller interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}, marker string) []string {
+	t.Helper()
+	collect := func(query string, args ...any) []string {
+		rows, err := caller.Query(ctx, query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return values
+	}
+	checks := collect(`
+		SELECT format('SELECT %L::text AS place WHERE EXISTS (SELECT 1 FROM engram.%I WHERE %I::text ILIKE ''%%'' || $1 || ''%%'')',
+		              c.relname || '.' || a.attname, c.relname, a.attname)
+		  FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+		 WHERE c.relnamespace = 'engram'::regnamespace AND c.relkind IN ('r', 'p')`)
+	return collect(strings.Join(checks, " UNION ALL ")+" ORDER BY place", marker)
+}
+
+// hostContent is a case and a claim of a host application whose every text
+// field holds the marker, and whose every commit is the commit.
+type hostContent struct {
+	marker, commit, workspaceKey, personKey string
+	caseID, claimID                         string
+	revision                                int
+	requestIDs                              []string
+}
+
+func (content *hostContent) requestID() string {
+	content.requestIDs = append(content.requestIDs, newRequestID())
+	return content.requestIDs[len(content.requestIDs)-1]
+}
+
+func (content *hostContent) provenance() fields {
+	return fields{"source_commit": content.commit, "source_branch": "branch " + content.marker, "session": "session " + content.marker, "paths": []string{"path/" + content.marker}}
+}
+
+func (content *hostContent) evidence(label string) []fields {
+	return []fields{{"source_type": "report", "external_ref": label + content.marker, "digest": content.marker, "summary": "evidence " + content.marker,
+		"coverage": "coverage " + content.marker, "source_commit": content.commit, "paths": []string{"path/" + content.marker}}}
+}
+
+func (content *hostContent) mustCheckpoint(t testing.TB, ctx context.Context, caller rowQuerier, event fields) {
+	t.Helper()
+	result, _ := mustHostCall(t, ctx, caller, content.workspaceKey, content.personKey, "checkpoint", fields{"request_id": content.requestID(),
+		"case_id": content.caseID, "expected_revision": content.revision, "event": event, "provenance": content.provenance()})
+	content.revision = int(result["revision"].(float64))
+}
+
+func (content *hostContent) mustRecordClaim(t testing.TB, ctx context.Context, caller rowQuerier, extra fields) string {
+	t.Helper()
+	input := fields{"request_id": content.requestID(), "case_id": content.caseID, "subject": fields{"kind": content.marker, "key": "claim " + content.marker},
+		"predicate": "is " + content.marker, "kind": "fact", "summary": "claim " + content.marker, "value": fields{content.marker: content.marker},
+		"identifiers": []string{content.marker}, "evidence": content.evidence("claim-"), "provenance": content.provenance()}
+	for name, value := range extra {
+		input[name] = value
+	}
+	result, _ := mustHostCall(t, ctx, caller, content.workspaceKey, content.personKey, "record_claim", input)
+	return result["claim_id"].(string)
+}
+
+func mustSeedHostContent(t testing.TB, ctx context.Context, caller rowQuerier, workspaceKey, personKey string) *hostContent {
+	t.Helper()
+	content := &hostContent{marker: canary(""), commit: testpg.RandomToken(20), workspaceKey: workspaceKey, personKey: personKey, revision: 1}
+	opened, _ := mustHostCall(t, ctx, caller, workspaceKey, personKey, "open_case", fields{"request_id": content.requestID(),
+		"title": "case " + content.marker, "subject": fields{"kind": content.marker, "key": "case " + content.marker},
+		"summary": "summary " + content.marker, "next_step": "next " + content.marker, "provenance": content.provenance()})
+	content.caseID = opened["case_id"].(string)
+	content.mustCheckpoint(t, ctx, caller, fields{"kind": "observation", "summary": "saw " + content.marker, "reason": "reason " + content.marker,
+		"next_step": "then " + content.marker, "evidence": content.evidence("event-"),
+		"details": fields{"action": content.marker, "command": content.marker, "test_id": content.marker}})
+	content.claimID = content.mustRecordClaim(t, ctx, caller, nil)
+	mustHostCall(t, ctx, caller, workspaceKey, personKey, "revise_claim", fields{"request_id": content.requestID(), "claim_id": content.claimID,
+		"expected_revision": 1, "reason": "again " + content.marker, "evidence": content.evidence("revision-"), "provenance": content.provenance()})
+	return content
+}
+
+// mustUseEveryOperation writes to and reads the content as its own person and
+// as another, and wants the marker back.
+func (content *hostContent) mustUseEveryOperation(t testing.TB, ctx context.Context, caller rowQuerier) {
+	t.Helper()
+	claimID := content.mustRecordClaim(t, ctx, caller, fields{"links": []fields{{"to_claim": content.claimID, "relation": "supports"}}})
+	mustHostCall(t, ctx, caller, content.workspaceKey, content.personKey, "revise_claim", fields{"request_id": newRequestID(), "claim_id": claimID,
+		"expected_revision": 1, "reason": "still works"})
+	content.mustCheckpoint(t, ctx, caller, fields{"kind": "note", "summary": "still works", "claim_id": claimID})
+	for _, personKey := range []string{content.personKey, "another person"} {
+		for operation, input := range map[string]fields{"get_case": {"case_id": content.caseID}, "get_timeline": {"claim_id": content.claimID}} {
+			if _, output := mustHostCall(t, ctx, caller, content.workspaceKey, personKey, operation, input); !strings.Contains(output, content.marker) {
+				t.Errorf("%s for %s must still return the kept content: %s", operation, personKey, output)
+			}
+		}
+	}
+	mustHostCall(t, ctx, caller, content.workspaceKey, "another person", "open_case", fields{"request_id": newRequestID(), "title": "Fresh"})
+}
+
+// assertErased wants no trace of the content, the target's id in the ledger
+// only, and no receipt for a write of the target.
+func assertErased(t testing.TB, ctx context.Context, caller pgx.Tx, erased *hostContent, targetID string, requestIDs []string) {
+	t.Helper()
+	for name, secret := range map[string]string{"text": erased.marker, "commit": erased.commit} {
+		if places := columnsHolding(t, ctx, caller, secret); len(places) != 0 {
+			t.Errorf("the erased %s is still in %v", name, places)
+		}
+	}
+	if places := columnsHolding(t, ctx, caller, targetID); len(places) != 1 || places[0] != "erasure.target_id" {
+		t.Errorf("the erased id must be in the ledger only, got %v", places)
+	}
+	var receipts int
+	if err := caller.QueryRow(ctx, `SELECT count(*) FROM engram.receipt WHERE request_id = ANY ($1::uuid[])`, requestIDs).Scan(&receipts); err != nil || receipts != 0 {
+		t.Errorf("%d request receipts of the erased content are left, err=%v", receipts, err)
+	}
+}
+
+func TestHostEraseRemovesContentEverywhereAndKeepsOnlyTheLedger(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	kept := mustSeedHostContent(t, ctx, hostPool, "team", "ann")
+	erased := mustSeedHostContent(t, ctx, hostPool, "team", "bob")
+
+	// The erased case also writes into the kept one: it flags a claim, rules
+	// one out, and has its own claim named and linked there.
+	hypothesisID := kept.mustRecordClaim(t, ctx, hostPool, fields{"kind": "hypothesis", "links": []fields{{"to_claim": erased.claimID, "relation": "depends_on"}}})
+	erased.mustCheckpoint(t, ctx, hostPool, fields{"kind": "source_reverted", "summary": "reverted " + erased.marker, "reverted_commit": erased.commit,
+		"affected_claims": []string{kept.claimID}})
+	erased.mustCheckpoint(t, ctx, hostPool, fields{"kind": "hypothesis_ruled_out", "claim_id": hypothesisID, "reason": "no: " + erased.marker,
+		"evidence": erased.evidence("against-")})
+	naming := &hostContent{marker: erased.marker, commit: erased.commit, workspaceKey: "team", personKey: "bob", caseID: kept.caseID, revision: kept.revision}
+	naming.mustCheckpoint(t, ctx, hostPool, fields{"kind": "note", "summary": "names " + erased.marker, "claim_id": erased.claimID, "next_step": "use " + erased.marker})
+	kept.revision = naming.revision
+
+	// Control: the marker is in every column that a caller's text reaches.
+	wantPlaces := "case_event.payload case_event.session_label case_event.source_branch case_event.summary " +
+		"claim.predicate claim.review_reason claim_revision.identifiers claim_revision.reason claim_revision.search_tsv claim_revision.session_label " +
+		"claim_revision.source_branch claim_revision.source_paths claim_revision.summary claim_revision.value " +
+		"evidence.coverage evidence.digest evidence.external_ref evidence.source_paths evidence.summary " +
+		"subject.external_key subject.subject_kind work_case.case_title work_case.next_step work_case.search_tsv"
+	if places := strings.Join(columnsHolding(t, ctx, deployment.AdminPool, erased.marker), " "); places != wantPlaces {
+		t.Fatalf("control: before the erasure the marker is in\n%s\nwant\n%s", places, wantPlaces)
+	}
+
+	// A restore from a backup brings the content back, as this rollback does.
+	// Applying the ledger must then remove just as much.
+	restored := mustBegin(t, ctx, deployment.AdminPool)
+	var ledger string
+	if err := pgx.BeginFunc(ctx, restored, func(savepoint pgx.Tx) error {
+		if _, err := hostErase(ctx, savepoint, "team", "case", erased.caseID); err != nil {
+			return err
+		}
+		if err := savepoint.QueryRow(ctx, `SELECT engram_admin.erasure_ledger()::text`).Scan(&ledger); err != nil {
+			return err
+		}
+		return errRestore
+	}); !errors.Is(err, errRestore) {
+		t.Fatal(err)
+	}
+	if len(columnsHolding(t, ctx, restored, erased.marker)) == 0 {
+		t.Fatal("control: the content must be back")
+	}
+	if _, err := restored.Exec(ctx, `SELECT engram_admin.reapply_erasures($1::text::jsonb)`, ledger); err != nil {
+		t.Fatal(err)
+	}
+	assertErased(t, ctx, restored, erased, erased.caseID, erased.requestIDs)
+	if err := restored.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := hostErase(ctx, hostPool, "team", "case", erased.caseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed["work_case"] != 1 || removed["case_event"] != 4 || removed["claim"] != 1 || removed["claim_revision"] != 2 || removed["case_event_blanked"] != 1 {
+		t.Errorf("row counts: %v", removed)
+	}
+	assertErased(t, ctx, mustBegin(t, ctx, deployment.AdminPool), erased, erased.caseID, erased.requestIDs)
+	if entries := adminCount(t, ctx, deployment, `SELECT count(*) FROM engram.erasure WHERE target_kind = 'case'`); entries != 1 {
+		t.Errorf("want one ledger entry, got %d", entries)
+	}
+
+	// The kept case has its flag and its ruled-out claim, and accepts work.
+	kept.mustUseEveryOperation(t, ctx, hostPool)
+	if marked := adminCount(t, ctx, deployment, `SELECT count(*) FROM engram.claim c JOIN engram.claim_revision cr ON cr.claim_id = c.claim_id AND cr.revision = c.current_revision
+		 WHERE (c.claim_id = $1::uuid AND c.review_flagged_at IS NOT NULL) OR (c.claim_id = $2::uuid AND cr.claim_status = 'ruled_out')`, kept.claimID, hypothesisID); marked != 2 {
+		t.Errorf("the kept claims must stay flagged and ruled out, got %d of 2", marked)
+	}
+	if _, _, err := hostCall(ctx, hostPool, "team", "bob", "get_case", fields{"case_id": erased.caseID}); !isSQLState(err, "PE004") {
+		t.Errorf("reading the erased case: want PE004, got %v", err)
+	}
+	if _, err := hostErase(ctx, hostPool, "team", "case", erased.caseID); !isSQLState(err, "PE004") {
+		t.Errorf("erasing it again: want PE004, got %v", err)
+	}
+}
+
+// errRestore undoes a savepoint on purpose.
+var errRestore = errors.New("undo")
+
+func TestHostEraseOfAClaimLeavesItsCaseUsable(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	kept := mustSeedHostContent(t, ctx, hostPool, "team", "ann")
+	// A claim filed under the kept case, and an event there that rules it out.
+	erased := &hostContent{marker: canary(""), commit: testpg.RandomToken(20), workspaceKey: "team", personKey: "bob", caseID: kept.caseID, revision: kept.revision}
+	erased.claimID = erased.mustRecordClaim(t, ctx, hostPool, fields{"links": []fields{{"to_claim": kept.claimID, "relation": "supports"}}})
+	claimRequestIDs := erased.requestIDs
+	erased.mustCheckpoint(t, ctx, hostPool, fields{"kind": "hypothesis_ruled_out", "claim_id": erased.claimID, "summary": "ruled out " + erased.marker,
+		"reason": "no: " + erased.marker, "next_step": "next " + erased.marker, "evidence": erased.evidence("against-")})
+	kept.revision = erased.revision
+
+	removed, err := hostErase(ctx, hostPool, "team", "claim", erased.claimID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed["claim"] != 1 || removed["claim_revision"] != 2 || removed["case_event_blanked"] != 1 || removed["work_case"] != 0 {
+		t.Errorf("row counts: %v", removed)
+	}
+	assertErased(t, ctx, mustBegin(t, ctx, deployment.AdminPool), erased, erased.claimID, claimRequestIDs)
+	kept.mustUseEveryOperation(t, ctx, hostPool)
+}
+
+func TestHostEraseCannotReachAnotherWorkspace(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team-1", "team-2")
+	own := mustSeedHostContent(t, ctx, hostPool, "team-1", "ann")
+	foreign := mustSeedHostContent(t, ctx, hostPool, "team-2", "bob")
+	everything := func() string {
+		t.Helper()
+		var records []string
+		for _, workspaceKey := range []string{"team-1", "team-2"} {
+			var record string
+			if err := deployment.AdminPool.QueryRow(ctx, `SELECT string_agg(record::text, E'\n') FROM engram.host_workspace hw,
+				LATERAL engram_admin.export_project(hw.workspace_id, hw.project_id) AS record WHERE hw.workspace_key = $1`, workspaceKey).Scan(&record); err != nil {
+				t.Fatal(err)
+			}
+			records = append(records, record)
+		}
+		return strings.Join(records, "\n")
+	}
+	before := everything()
+
+	tx := mustBegin(t, ctx, hostPool)
+	refusal := func(workspaceKey, targetKind, targetID any) pgconn.PgError {
+		t.Helper()
+		var refused *pgconn.PgError
+		err := pgx.BeginFunc(ctx, tx, func(savepoint pgx.Tx) error {
+			_, err := hostErase(ctx, savepoint, workspaceKey, targetKind, targetID)
+			return err
+		})
+		if !errors.As(err, &refused) {
+			t.Fatalf("erase %v %v in %v must be refused, got %v", targetKind, targetID, workspaceKey, err)
+		}
+		return *refused
+	}
+	for targetKind, ids := range map[string][2]string{"case": {own.caseID, foreign.caseID}, "claim": {own.claimID, foreign.claimID}} {
+		// A session's first refusal has its own context wording, so it is not compared.
+		refusal("team-1", targetKind, newRequestID())
+		withRandomID := refusal("team-1", targetKind, newRequestID())
+		if withRandomID.Code != "PE004" {
+			t.Fatalf("a random %s id: want PE004, got %+v", targetKind, withRandomID)
+		}
+		otherKind := map[string]string{"case": own.claimID, "claim": own.caseID}[targetKind]
+		for name, refused := range map[string]pgconn.PgError{
+			"another workspace's id": refusal("team-1", targetKind, ids[1]),
+			"an unknown key":         refusal("team-3", targetKind, ids[0]),
+			"a null key":             refusal(nil, targetKind, ids[0]),
+			"a null id":              refusal("team-1", targetKind, nil),
+			"an id of another kind":  refusal("team-1", targetKind, otherKind),
+		} {
+			if refused != withRandomID {
+				t.Errorf("%s with %s is told from a random id:\n%+v\n%+v", targetKind, name, refused, withRandomID)
+			}
+		}
+	}
+	var projectID string
+	if err := deployment.AdminPool.QueryRow(ctx, `SELECT project_id::text FROM engram.host_workspace WHERE workspace_key = 'team-1'`).Scan(&projectID); err != nil {
+		t.Fatal(err)
+	}
+	for _, targetKind := range []any{"project", "session", "workspace", "Case", "", nil} {
+		if refused := refusal("team-1", targetKind, projectID); refused.Code != "PE006" {
+			t.Errorf("target kind %v: want PE006, got %+v", targetKind, refused)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if everything() != before || adminCount(t, ctx, deployment, `SELECT count(*) FROM engram.erasure`) != 0 {
+		t.Error("a refused erasure changed something")
+	}
+
+	// Control: each id can be erased from its own workspace, which leaves the other alone.
+	for _, target := range []struct{ workspaceKey, kind, id string }{{"team-1", "claim", own.claimID}, {"team-1", "case", own.caseID}} {
+		if _, err := hostErase(ctx, hostPool, target.workspaceKey, target.kind, target.id); err != nil {
+			t.Errorf("%s in its own workspace: %v", target.kind, err)
+		}
+	}
+	foreign.mustUseEveryOperation(t, ctx, hostPool)
+}
+
+func TestHostExportContainsOnlyItsOwnWorkspace(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team-1", "team-2")
+	contents := []*hostContent{mustSeedHostContent(t, ctx, hostPool, "team-1", "ann"), mustSeedHostContent(t, ctx, hostPool, "team-2", "bob")}
+	for index, own := range contents {
+		foreign := contents[1-index]
+		mustHostCall(t, ctx, hostPool, own.workspaceKey, own.personKey, "record_claim", fields{"request_id": newRequestID(), "predicate": "is", "kind": "fact",
+			"subject": fields{"kind": "k", "key": "k"}, "summary": "linked", "links": []fields{{"to_claim": own.claimID, "relation": "supports"}}})
+		records, err := hostExport(ctx, hostPool, own.workspaceKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tables, output := map[string]int{}, strings.Join(records, "\n")
+		for _, record := range records {
+			var line struct {
+				Table string         `json:"table"`
+				Row   map[string]any `json:"row"`
+			}
+			if err := json.Unmarshal([]byte(record), &line); err != nil || line.Row == nil {
+				t.Fatalf("not a record: %s err=%v", record, err)
+			}
+			tables[line.Table]++
+		}
+		if got, want := fmt.Sprint(tables), "map[case_event:2 claim:2 claim_revision:3 evidence:3 link:1 principal:1 project:1 subject:3 support:2 work_case:1]"; got != want {
+			t.Errorf("%s: rows per table %s, want %s", own.workspaceKey, got, want)
+		}
+		for _, expected := range []string{own.marker, own.personKey, own.caseID, own.claimID} {
+			if !strings.Contains(output, expected) {
+				t.Errorf("%s: its own %q is missing", own.workspaceKey, expected)
+			}
+		}
+		var foreignIDs []string
+		if err := deployment.AdminPool.QueryRow(ctx, `SELECT ARRAY[workspace_id::text, project_id::text, device_id::text] FROM engram.host_workspace WHERE workspace_key = $1`,
+			foreign.workspaceKey).Scan(&foreignIDs); err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range append(foreignIDs, foreign.marker, foreign.commit, `"`+foreign.personKey+`"`, foreign.caseID, foreign.claimID) {
+			if strings.Contains(output, secret) {
+				t.Errorf("%s: the export holds %q of the other workspace", own.workspaceKey, secret)
+			}
+		}
+	}
+	for _, workspaceKey := range []any{"team-3", "TEAM-1", "", nil} {
+		if records, err := hostExport(ctx, hostPool, workspaceKey); !isSQLState(err, "PE004") {
+			t.Errorf("workspace key %v: want PE004, got %d records err=%v", workspaceKey, len(records), err)
+		}
+	}
+}
+
+func TestHostEraseAndHostExportWorkForAnUnprivilegedLoginThroughAWrapper(t *testing.T) {
+	ctx := testContext(t)
+	deployment, hostPool := newHostDatabase(t, ctx, "team")
+	content := mustSeedHostContent(t, ctx, hostPool, "team", "ann")
+	mustCreateWrapper(t, ctx, deployment, hostPool)
+	if _, err := hostPool.Exec(ctx, `
+		CREATE FUNCTION app.forget(p_kind text, p_id uuid) RETURNS jsonb
+		LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+		AS $$ SELECT engram_host.erase('team', p_kind, p_id) $$;
+		CREATE FUNCTION app.download() RETURNS SETOF jsonb
+		LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+		AS $$ SELECT engram_host.export('team') $$`); err != nil {
+		t.Fatal(err)
+	}
+	plainPool := deployment.MustPlainLogin(t)
+	if _, err := hostErase(ctx, plainPool, "team", "case", content.caseID); !isSQLState(err, "42501") {
+		t.Errorf("a direct erasure: want 42501, got %v", err)
+	}
+	if _, err := hostExport(ctx, plainPool, "team"); !isSQLState(err, "42501") {
+		t.Errorf("a direct export: want 42501, got %v", err)
+	}
+	exported := func() string {
+		t.Helper()
+		var output string
+		if err := plainPool.QueryRow(ctx, `SELECT string_agg(record::text, E'\n') FROM app.download() AS record`).Scan(&output); err != nil {
+			t.Fatalf("export through the wrapper: %v", err)
+		}
+		return output
+	}
+	if !strings.Contains(exported(), content.marker) {
+		t.Error("the export through the wrapper lacks the content")
+	}
+	for _, target := range [][2]string{{"claim", content.claimID}, {"case", content.caseID}} {
+		if _, err := plainPool.Exec(ctx, `SELECT app.forget($1, $2::uuid)`, target[0], target[1]); err != nil {
+			t.Fatalf("erase a %s through the wrapper: %v", target[0], err)
+		}
+	}
+	if output := exported(); strings.Contains(output, content.marker) {
+		t.Errorf("the export still holds erased content: %s", output)
+	}
+	if places := columnsHolding(t, ctx, deployment.AdminPool, content.marker); len(places) != 0 {
+		t.Errorf("the erased text is still in %v", places)
+	}
+}

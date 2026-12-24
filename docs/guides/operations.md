@@ -123,7 +123,8 @@ What is removed:
   and subjects nothing else refers to. Where one of its events flagged a
   claim elsewhere for review, the flag stays and the quoted text goes. Where
   one of its events ruled out a claim filed under another case, that claim
-  stays ruled out, and the reason and evidence this case gave are removed.
+  stays ruled out, and the reason, evidence, commit, branch and paths this
+  case gave are removed.
 - A **claim**: the claim with the same derived records. Events in its case
   that quoted it are blanked (`[erased]`), not removed, so the case keeps
   its revision numbering. If such an event set the case's next step, the
