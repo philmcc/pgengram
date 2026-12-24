@@ -12,11 +12,13 @@
 #   scripts/testpg.sh down                         remove every pgengram test cluster
 set -euo pipefail
 
-# Set this to run the tests of two checkouts side by side.
+# Set this to run the tests of two checkouts side by side. For two sets in one
+# checkout, give each its own PGENGRAM_TEST_STATE_DIR too: it holds the cluster
+# file, which `make verify CLUSTER_FILE=...` then reads.
 name_prefix="${PGENGRAM_TEST_PREFIX:-pgengram-test}"
 
 repository_root="$(cd "$(dirname "$0")/.." && pwd)"
-state_directory="${repository_root}/.local/testpg"
+state_directory="${PGENGRAM_TEST_STATE_DIR:-${repository_root}/.local/testpg}"
 cluster_file="${state_directory}/clusters.json"
 
 command -v docker >/dev/null || { echo "docker is required for the disposable PostgreSQL harness" >&2; exit 1; }
@@ -115,7 +117,7 @@ up() {
       sleep 0.5
     done
   done
-  echo "started ${cluster_count} PostgreSQL ${postgres_major} cluster(s) on loopback; cluster file: .local/testpg/clusters.json"
+  echo "started ${cluster_count} PostgreSQL ${postgres_major} cluster(s) on loopback; cluster file: ${cluster_file#"${repository_root}/"}"
 }
 
 case "${1:-}" in

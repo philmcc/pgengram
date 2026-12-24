@@ -15,7 +15,7 @@ import (
 // versions this library can talk to. A newer or older schema is refused.
 const (
 	MinimumSchemaVersion = 5
-	MaximumSchemaVersion = 12
+	MaximumSchemaVersion = 13
 	// MinimumAgentSchemaVersion is the first schema with agent logins.
 	MinimumAgentSchemaVersion = 7
 )

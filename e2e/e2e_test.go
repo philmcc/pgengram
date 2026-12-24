@@ -358,7 +358,7 @@ func TestTwoProcessHandoverAcrossMachinesAndProfiles(t *testing.T) {
 
 	// --- Owner provisions one personal database for several computers. ---
 	initialised := w.admin(owner, "init")
-	if initialised["deployment_created"] != true || initialised["schema_version"].(float64) != 12 {
+	if initialised["deployment_created"] != true || initialised["schema_version"].(float64) != 13 {
 		t.Fatalf("init: %v", initialised)
 	}
 	if again := w.admin(owner, "init"); again["deployment_created"] != false || again["deployment_id"] != initialised["deployment_id"] {

@@ -54,7 +54,8 @@ cd pgengram && make build
 If you do not use Homebrew, put `pgengram` in a permanent folder on your PATH:
 your agents' settings will point at that file.
 
-You also need a PostgreSQL 16, 17 or 18 database, with no extensions.
+You also need a PostgreSQL 16, 17 or 18 database, with no extensions. (Inside
+[another application](docs/guides/host-applications.md), 14 and 15 work too.)
 pgengram is used daily on macOS; on Linux only its tests have been run. It
 does not run on Windows.
 
@@ -93,6 +94,9 @@ To take pgengram out of an agent: `pgengram uninstall claude-code`.
 - [Work for an employer](docs/guides/isolated-companies.md): read this first
 - [One login per project](docs/guides/per-project-logins.md): the stricter
   way, without automatic capture
+- [Inside another application](docs/guides/host-applications.md): for an
+  application with its own database and users; plain SQL files, PostgreSQL 14
+  to 18
 
 Design notes are in [docs/adr](docs/adr). The [Go package](doc.go) and
 `mcpserver` can be used by other programs.

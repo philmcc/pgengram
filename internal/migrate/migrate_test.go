@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -83,6 +84,36 @@ func TestApplyIsIdempotentAndRefusesModifiedOrNewerSchemas(t *testing.T) {
 	}
 }
 
+// A later migration may have replaced what the missing one defines, so
+// applying the missing one last would bring the older definition back.
+func TestApplyRefusesAMissingVersionBelowAnAppliedOne(t *testing.T) {
+	cluster := testpg.Clusters(t, 1)[0]
+	_, adminDSN := testpg.NewDatabase(t, cluster)
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	migrationSet, err := migrate.Load(migrations.Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrate.Apply(ctx, conn, migrationSet[:10]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM engram.schema_migration WHERE migration_version = 7`); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := migrate.Apply(ctx, conn, migrationSet)
+	if !errors.Is(err, migrate.ErrMissingMigration) || !strings.Contains(err.Error(), "007") || len(applied) != 0 {
+		t.Errorf("want a refusal that names 007 and nothing applied, got %v err=%v", applied, err)
+	}
+	if err := migrate.VerifyCurrent(ctx, conn, migrationSet[:10]); !errors.Is(err, migrate.ErrMissingMigration) {
+		t.Errorf("verify current: want the same refusal, got %v", err)
+	}
+}
+
 func TestApplyRollsBackFailedMigrationCompletely(t *testing.T) {
 	cluster := testpg.Clusters(t, 1)[0]
 	_, adminDSN := testpg.NewDatabase(t, cluster)
@@ -119,36 +150,22 @@ func TestApplyRollsBackFailedMigrationCompletely(t *testing.T) {
 // would be on a managed PostgreSQL service.
 func TestApplyWorksForNonSuperuserInstallerWithCreateRole(t *testing.T) {
 	cluster := testpg.Clusters(t, 3)[2]
-	databaseName, adminDSN := testpg.NewDatabase(t, cluster)
+	databaseName, _ := testpg.NewDatabase(t, cluster)
 	ctx := context.Background()
-	superuserConnection, err := pgx.Connect(ctx, adminDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer superuserConnection.Close(ctx)
-	const installerName = "pge_test_installer"
-	installerPassword := testpg.RandomToken(12)
-	for _, statement := range []string{
-		`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pge_test_installer') THEN CREATE ROLE pge_test_installer LOGIN CREATEROLE; END IF; END $$`,
-		"ALTER ROLE " + installerName + " PASSWORD '" + installerPassword + "'",
-		"GRANT CREATE ON DATABASE " + databaseName + " TO " + installerName,
-	} {
-		if _, err := superuserConnection.Exec(ctx, statement); err != nil {
-			t.Fatalf("%s: %v", statement, err)
-		}
-	}
-	installerConnection, err := pgx.Connect(ctx, cluster.DSN(installerName, installerPassword, databaseName, "disable"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer installerConnection.Close(ctx)
 	migrationSet, err := migrate.Load(migrations.Files)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := migrate.Apply(ctx, installerConnection, migrationSet); err != nil {
-		t.Fatalf("non-superuser installer: %v", err)
-	}
+	var installerConnection *pgx.Conn
+	testpg.AsInstaller(t, cluster, databaseName, func(installerDSN string) {
+		if installerConnection, err = pgx.Connect(ctx, installerDSN); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := migrate.Apply(ctx, installerConnection, migrationSet); err != nil {
+			t.Fatalf("non-superuser installer: %v", err)
+		}
+	})
+	defer installerConnection.Close(ctx)
 
 	// The same non-superuser can administer: provision and issue a login that works.
 	administrator := admin.New(installerConnection)
@@ -181,6 +198,10 @@ func TestApplyWorksForNonSuperuserInstallerWithCreateRole(t *testing.T) {
 	var identity []byte
 	if err := runtimeConnection.QueryRow(ctx, `SELECT engram.whoami($1::uuid, $2::uuid)`, deploymentID, projectID).Scan(&identity); err != nil {
 		t.Fatalf("whoami as runtime login: %v", err)
+	}
+	// It can also set up a workspace for a host application.
+	if _, err := installerConnection.Exec(ctx, `SELECT engram_host.ensure_workspace('team', 'Team')`); err != nil {
+		t.Fatalf("ensure workspace as non-superuser: %v", err)
 	}
 	// The same non-superuser can export and erase: these run with its own
 	// rights, so a missing grant or policy would show here and nowhere else.

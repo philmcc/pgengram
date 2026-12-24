@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the files for one release into dist/: a program for each system,
-# checksums and the Homebrew formula. It uploads nothing.
+# Builds the files for one release into dist/: a program for each system, the
+# schema as SQL files, checksums and the Homebrew formula. It uploads nothing.
 #
 #   scripts/release.sh 0.1.0
 set -euo pipefail
@@ -56,6 +56,12 @@ for target in $targets; do
   # No user name, group or macOS extras from this computer in the archive.
   COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -czf "dist/$name.tar.gz" -C "dist/work/$name" pgengram LICENSE README.md THIRD_PARTY_NOTICES
 done
+
+# The schema for a host application, the same for every system.
+schema_name="pgengram-schema-$version"
+go run "$package" schema export --dir "dist/work/$schema_name" >/dev/null
+cp LICENSE "dist/work/$schema_name/"
+COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -czf "dist/$schema_name.tar.gz" -C dist/work "$schema_name"
 rm -rf dist/work
 (cd dist && shasum -a 256 ./*.tar.gz | sed 's| \./| |' > checksums.txt)
 

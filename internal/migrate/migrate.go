@@ -17,7 +17,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// advisoryLockKey serialises concurrent installers on one database.
+// advisoryLockKey serialises concurrent installers on one database, this one
+// and the rendered files.
 const advisoryLockKey int64 = 0x7067656e6772616d // "pgengram"
 
 // MinimumServerVersionNum is PostgreSQL 16, the lowest supported major.
@@ -75,6 +76,10 @@ var ErrInstallerCapability = errors.New("installer capability check failed")
 
 // ErrSchemaMismatch reports an unknown, newer or modified applied migration.
 var ErrSchemaMismatch = errors.New("database schema does not match this binary")
+
+// ErrMissingMigration reports a gap: a version that was never applied, below
+// one that was.
+var ErrMissingMigration = errors.New("a migration is missing below one already applied")
 
 // CheckInstallerCapabilities verifies the server version and that the
 // connected role can create roles and schemas. It never relaxes a control.
@@ -153,13 +158,20 @@ func verifyApplied(appliedChecksums map[int]string, migrationSet []Migration) er
 	for _, migration := range migrationSet {
 		embeddedByVersion[migration.Version] = migration
 	}
+	latestApplied := 0
 	for appliedVersion, appliedChecksum := range appliedChecksums {
+		latestApplied = max(latestApplied, appliedVersion)
 		embedded, known := embeddedByVersion[appliedVersion]
 		if !known {
 			return fmt.Errorf("%w: database has migration %03d that this binary does not know; upgrade the binary", ErrSchemaMismatch, appliedVersion)
 		}
 		if embedded.Checksum != appliedChecksum {
 			return fmt.Errorf("%w: checksum of applied migration %03d differs from this binary", ErrSchemaMismatch, appliedVersion)
+		}
+	}
+	for _, migration := range migrationSet {
+		if _, isApplied := appliedChecksums[migration.Version]; !isApplied && migration.Version < latestApplied {
+			return fmt.Errorf("%w: %03d_%s is missing and %03d is applied", ErrMissingMigration, migration.Version, migration.Name, latestApplied)
 		}
 	}
 	return nil

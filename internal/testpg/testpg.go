@@ -12,6 +12,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,9 +137,127 @@ func NewDatabase(t testing.TB, cluster ClusterInfo) (databaseName string, adminD
 	return databaseName, cluster.DSN(cluster.User, cluster.Password, databaseName, "disable")
 }
 
-// NewDeployment creates a database, applies every migration and initialises
-// the deployment in the given mode ("standard" or "strict").
-func NewDeployment(t testing.TB, cluster ClusterInfo, deploymentMode string) *Deployment {
+// SupportsDeviceLogins reports whether device and agent logins can be issued
+// here. Below PostgreSQL 16 only a host application can use pgengram.
+func (c ClusterInfo) SupportsDeviceLogins() bool { return c.Major >= 16 }
+
+// InstallerLoginName is a login with CREATEROLE and without superuser, as an
+// owner has on a managed service. All tests of a cluster share it.
+const InstallerLoginName = "pge_test_installer"
+
+// AsInstaller lets the installer login create schemas in the database, the
+// least it needs, and calls install with its DSN. Test processes run side by
+// side, so a lock covers creating the login, not the installation.
+func AsInstaller(t testing.TB, cluster ClusterInfo, databaseName string, install func(installerDSN string)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	maintenanceConnection, err := pgx.Connect(ctx, cluster.DSN(cluster.User, cluster.Password, "postgres", "disable"))
+	if err != nil {
+		t.Fatalf("connect to disposable cluster: %v", err)
+	}
+	defer maintenanceConnection.Close(ctx)
+	for _, statement := range []string{
+		`SELECT pg_advisory_lock(hashtext('pgengram test installer'))`,
+		`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '` + InstallerLoginName + `') THEN
+		   CREATE ROLE ` + InstallerLoginName + ` LOGIN CREATEROLE INHERIT PASSWORD '` + cluster.Password + `'; END IF; END $$`,
+		"GRANT CREATE ON DATABASE " + pgx.Identifier{databaseName}.Sanitize() + " TO " + InstallerLoginName,
+	} {
+		if _, err := maintenanceConnection.Exec(ctx, statement); err != nil {
+			t.Fatalf("prepare the installer login: %v", err)
+		}
+	}
+	maintenanceConnection.Close(ctx)
+	install(cluster.DSN(InstallerLoginName, cluster.Password, databaseName, "disable"))
+}
+
+// MustExportFiles writes the SQL files for psql into a temporary directory.
+func MustExportFiles(t testing.TB) (directory string) {
+	t.Helper()
+	migrationSet, err := migrate.Load(migrations.Files)
+	if err != nil {
+		t.Fatalf("load migrations: %v", err)
+	}
+	directory = t.TempDir()
+	if _, err := migrate.Export(directory, migrationSet); err != nil {
+		t.Fatalf("export the schema: %v", err)
+	}
+	return directory
+}
+
+// InstallFromFiles applies the exported files of the directory that are meant
+// for this cluster, as a host application would: with the server's own psql, as
+// a login that is not a superuser, one transaction per file.
+func InstallFromFiles(t testing.TB, cluster ClusterInfo, databaseName, directory string) {
+	t.Helper()
+	AsInstaller(t, cluster, databaseName, func(string) {
+		inContainer := func(arguments ...string) {
+			t.Helper()
+			command := exec.Command("docker", arguments...)
+			command.Env = append(os.Environ(), "PGPASSWORD="+cluster.Password)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("install from files: %v: %s", err, output)
+			}
+		}
+		containerDirectory := "/tmp/" + databaseName + "_schema"
+		inContainer("cp", directory, cluster.Name+":"+containerDirectory)
+		inContainer("exec", "-e", "PGPASSWORD", cluster.Name, "sh", "-euc", `
+			for file in "$1"/[0-9]*.sql; do
+			  case "$file" in *.pg14.sql) major=14 ;; *) major=16 ;; esac
+			  [ "$major" = "$4" ] || continue
+			  psql -q -h 127.0.0.1 -U "$2" -d "$3" -v ON_ERROR_STOP=1 --single-transaction -f "$file"
+			done
+			rm -rf "$1"`, "sh", containerDirectory, InstallerLoginName, databaseName, map[bool]string{true: "16", false: "14"}[cluster.SupportsDeviceLogins()])
+	})
+}
+
+// StartServer starts one more disposable server, empty and with no pgengram
+// roles, and removes it at cleanup. The purpose keeps the names of two apart.
+func StartServer(t testing.TB, purpose string, serverMajor int) ClusterInfo {
+	t.Helper()
+	stateDirectory := t.TempDir()
+	run := func(arguments ...string) error {
+		command := exec.Command("scripts/testpg.sh", arguments...)
+		command.Env = append(os.Environ(), "PGENGRAM_TEST_PREFIX="+Clusters(t, 1)[0].Name+"-"+purpose, "PGENGRAM_TEST_STATE_DIR="+stateDirectory)
+		output, err := command.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("testpg.sh %v: %w: %s", arguments, err, output)
+		}
+		return nil
+	}
+	t.Cleanup(func() {
+		if err := run("down"); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := run("up", fmt.Sprint(serverMajor), "1"); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(filepath.Join(stateDirectory, "clusters.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clusters []ClusterInfo
+	if err := json.Unmarshal(contents, &clusters); err != nil || len(clusters) != 1 {
+		t.Fatalf("parse cluster file: %d clusters, %v", len(clusters), err)
+	}
+	return clusters[0]
+}
+
+// ContainerAddress returns the address at which other containers reach the server.
+func ContainerAddress(t testing.TB, cluster ClusterInfo) string {
+	t.Helper()
+	output, err := exec.Command("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cluster.Name).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(output))
+}
+
+// NewMigratedDatabase creates a database and applies every migration, from
+// the exported files below PostgreSQL 16, but does not initialise the
+// deployment, so DeploymentID is empty.
+func NewMigratedDatabase(t testing.TB, cluster ClusterInfo) *Deployment {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -144,6 +265,14 @@ func NewDeployment(t testing.TB, cluster ClusterInfo, deploymentMode string) *De
 	installerConnection, err := pgx.Connect(ctx, adminDSN)
 	if err != nil {
 		t.Fatalf("connect installer: %v", err)
+	}
+	if !cluster.SupportsDeviceLogins() {
+		// The installer refuses such a server, so these come from the files.
+		installerConnection.Close(ctx)
+		InstallFromFiles(t, cluster, databaseName, MustExportFiles(t))
+		adminPool := OpenPool(t, adminDSN)
+		return &Deployment{Cluster: cluster, DatabaseName: databaseName, AdminDSN: adminDSN, AdminPool: adminPool,
+			Administrator: admin.New(adminPool)}
 	}
 	migrationSet, err := migrate.Load(migrations.Files)
 	if err != nil {
@@ -155,12 +284,22 @@ func NewDeployment(t testing.TB, cluster ClusterInfo, deploymentMode string) *De
 	installerConnection.Close(ctx)
 
 	adminPool := OpenPool(t, adminDSN)
-	deployment := &Deployment{Cluster: cluster, DatabaseName: databaseName, AdminDSN: adminDSN, AdminPool: adminPool,
+	return &Deployment{Cluster: cluster, DatabaseName: databaseName, AdminDSN: adminDSN, AdminPool: adminPool,
 		Administrator: admin.New(adminPool)}
-	deployment.DeploymentID, err = deployment.Administrator.InitDeployment(ctx, deploymentMode)
+}
+
+// NewDeployment creates a database, applies every migration and initialises
+// the deployment in the given mode ("standard" or "strict").
+func NewDeployment(t testing.TB, cluster ClusterInfo, deploymentMode string) *Deployment {
+	t.Helper()
+	deployment := NewMigratedDatabase(t, cluster)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	deploymentID, err := deployment.Administrator.InitDeployment(ctx, deploymentMode)
 	if err != nil {
 		t.Fatalf("init deployment: %v", err)
 	}
+	deployment.DeploymentID = deploymentID
 	return deployment
 }
 
@@ -281,4 +420,34 @@ func (d *Deployment) MustAgentLogin(t testing.TB, workspaceID, deviceID, agentKi
 	dsn := d.Cluster.DSN(issued.LoginName, issued.Password, d.DatabaseName, "disable")
 	return &AgentLogin{LoginName: issued.LoginName, Password: issued.Password, DSN: dsn, Pool: OpenPool(t, dsn),
 		WorkspaceID: workspaceID, DeviceID: deviceID, PrincipalID: issued.PrincipalID}
+}
+
+// MustPlainLogin creates a login with no pgengram role and opens a pool as it.
+func (d *Deployment) MustPlainLogin(t testing.TB) *pgxpool.Pool {
+	t.Helper()
+	return OpenPool(t, d.createLogin(t, ""))
+}
+
+// MustHostLogin creates the login of a host application, a member of
+// pgengram_host, and opens a pool as that login.
+func (d *Deployment) MustHostLogin(t testing.TB) *pgxpool.Pool {
+	t.Helper()
+	return OpenPool(t, d.createLogin(t, "pgengram_host"))
+}
+
+// createLogin creates a login that inherits groupRole, when one is given, and
+// returns its DSN.
+func (d *Deployment) createLogin(t testing.TB, groupRole string) string {
+	t.Helper()
+	loginName, password := "test_login_"+RandomToken(8), RandomToken(16)
+	statements := []string{"CREATE ROLE " + loginName + " LOGIN INHERIT PASSWORD '" + password + "'"}
+	if groupRole != "" {
+		statements = append(statements, "GRANT "+groupRole+" TO "+loginName)
+	}
+	for _, statement := range statements {
+		if _, err := d.AdminPool.Exec(context.Background(), statement); err != nil {
+			t.Fatalf("create login in group %q: %v", groupRole, err)
+		}
+	}
+	return d.Cluster.DSN(loginName, password, d.DatabaseName, "disable")
 }

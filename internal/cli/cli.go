@@ -74,6 +74,7 @@ Owner (administrative connection, never given to an agent):
   pgengram erase             --workspace ID --project ID (--case ID | --claim ID | --session ID | --whole-project) --confirm ID
   pgengram erasure export    --out FILE
   pgengram erasure reapply   --ledger FILE
+  pgengram schema export     --dir DIR       the schema as SQL files for psql, for a host application (no connection)
 
 Each device:
   pgengram connect     --descriptor FILE [--local-only] [--sslrootcert FILE] [--keep-descriptor]
@@ -163,6 +164,8 @@ func describe(err error) (code, message, fixSuggestion string) {
 		return "credential_unusable", err.Error(), "Store remote credentials in the OS credential manager."
 	case errors.Is(err, migrate.ErrInstallerCapability):
 		return "installer_capability", err.Error(), "Connect as the database owner role with CREATEROLE (no superuser needed) and CREATE on the database."
+	case errors.Is(err, migrate.ErrMissingMigration):
+		return "schema_incomplete", err.Error(), "Nothing was changed. Do not apply the missing migration now: a later one may have replaced part of it. Restore a backup from before the later one was applied, then apply every migration in order."
 	case errors.Is(err, migrate.ErrSchemaMismatch):
 		return "schema_mismatch", err.Error(), "Do not edit applied migrations. Use a pgengram version that matches this database."
 	}
@@ -229,6 +232,15 @@ func (c *invocation) dispatch(arguments []string) error {
 			return usagef("erasure: unknown subcommand (not echoed); run `pgengram help`")
 		}
 		return c.runLifecycle(name+" "+subcommand, subArguments)
+	case "schema":
+		subcommand, subArguments, err := sub()
+		if err != nil {
+			return err
+		}
+		if subcommand != "export" {
+			return usagef("schema: unknown subcommand (not echoed); use export")
+		}
+		return c.runSchemaExport(subArguments)
 	case "record":
 		return c.runRecord(rest)
 	case "flush":
