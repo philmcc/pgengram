@@ -49,24 +49,33 @@ them as `pgengram-schema-VERSION.tar.gz`. `NNN_name.sql` is for PostgreSQL 16
 and later, `NNN_name.pg14.sql` for 14 and 15, and `manifest.tsv` lists the
 checksums.
 
-Apply the files for your version in order, each in its own transaction:
+Apply the files for your version in order, each in its own transaction, from a
+script. On PostgreSQL 16 and later:
 
 ```sh
-# PostgreSQL 16 and later
 for file in pgengram-schema/[0-9]*.sql; do
   case "$file" in *.pg14.sql) continue ;; esac
-  psql -v ON_ERROR_STOP=1 --single-transaction -f "$file" "$DATABASE" || break
-done
-
-# PostgreSQL 14 and 15
-for file in pgengram-schema/[0-9]*.pg14.sql; do
-  psql -v ON_ERROR_STOP=1 --single-transaction -f "$file" "$DATABASE" || break
+  psql -v ON_ERROR_STOP=1 --single-transaction -f "$file" "$DATABASE" || exit 1
 done
 ```
 
-Never leave out `--single-transaction`. The files use `SET LOCAL ROLE`, which
-does nothing outside a transaction, so the objects would belong to the wrong
-role. Such a file ends with an error; drop what it created and start again.
+On PostgreSQL 14 and 15:
+
+```sh
+for file in pgengram-schema/[0-9]*.pg14.sql; do
+  psql -v ON_ERROR_STOP=1 --single-transaction -f "$file" "$DATABASE" || exit 1
+done
+```
+
+Never leave out `ON_ERROR_STOP` or `--single-transaction`. The files use `SET
+LOCAL ROLE`, which does nothing outside a transaction, so the objects would
+belong to the wrong role. With both options, a file that is applied in the wrong
+way or on the wrong server version stops before it changes anything, and any
+other failure undoes the whole file: correct the cause and apply it again.
+
+If a very first install was started without them and left something behind, drop
+the `engram` schemas it created and start again. Do that only when no record was
+ever written; for an upgrade see [below](#upgrade).
 
 The installing role needs no superuser right. It owns the database, or has
 CREATE on it, and has CREATEROLE and INHERIT (the default).
@@ -94,9 +103,51 @@ the files with a higher number than this, as the same installing role:
 SELECT max(migration_version) FROM engram.schema_migration;
 ```
 
-A file that was applied before fails and changes nothing. There are no down
-migrations: take a backup first. On PostgreSQL 16 and later, `pgengram init`
-accepts a database installed from the files, and the other way round.
+Stop at the first file that fails. A file that was applied before fails and
+changes nothing. There are no down migrations: take a backup first. If an
+upgrade was applied without `--single-transaction` and left something behind,
+restore that backup. Never drop the schemas to try again: that deletes every
+record.
+
+On PostgreSQL 16 and later, `pgengram init` accepts a database installed from
+the `.sql` files, and the other way round. It is not for a database that came
+from 14 or 15.
+
+## Move from PostgreSQL 14 or 15 to a later version
+
+Stop the application. On the new server, with the `pg_dumpall` and `pg_dump` of
+the new version and as a superuser of both servers:
+
+```sh
+pg_dumpall -d "$OLD_SERVER" --roles-only > roles.sql
+psql -d "$NEW_SERVER" -f roles.sql
+pg_dump -d "$OLD_SERVER dbname=$DATABASE_NAME" --create > database.sql
+psql -v ON_ERROR_STOP=1 -d "$NEW_SERVER" -f database.sql
+```
+
+`OLD_SERVER` and `NEW_SERVER` are connection strings such as `host=... user=...
+dbname=postgres`. The second command reports that `postgres` already exists,
+which is expected. `roles.sql` holds password hashes and sets the passwords of
+the old server, that of `postgres` included: keep it safe and delete it
+afterwards.
+
+From PostgreSQL 16 on, having CREATEROLE is no longer enough to grant a role.
+Give the installing role, here `app_installer`, what it has after an install on
+the new version, as a superuser:
+
+```sql
+GRANT pgengram_owner, pgengram_exec TO app_installer WITH ADMIN TRUE, SET TRUE, INHERIT FALSE;
+GRANT pgengram_admin, pgengram_host TO app_installer WITH ADMIN TRUE, SET TRUE, INHERIT TRUE;
+GRANT pgengram_runtime TO app_installer WITH ADMIN TRUE, SET FALSE, INHERIT FALSE;
+```
+
+From then on apply the `.sql` files when you upgrade.
+
+**Such a database stays for a host application only.** Its functions for issuing
+device and agent logins came from the files for 14 and 15, and the logins they
+make could take on the role `pgengram_runtime`. Issuing one is therefore refused
+with `PE006`, and there is no way to convert the database. Do not use `pgengram
+init` on it. For device and agent logins, use a new database.
 
 ## The functions
 
@@ -185,16 +236,29 @@ and the table that connects keys to people are not in it. There is no import.
 
 ## Remove
 
+As the installing role, in the database:
+
 ```sql
 BEGIN;
 SET LOCAL ROLE pgengram_owner;
 DROP SCHEMA engram_host, engram_admin, engram CASCADE;
+DROP OWNED BY pgengram_owner;
+SET LOCAL ROLE pgengram_exec;
+DROP OWNED BY pgengram_exec;
+SET LOCAL ROLE pgengram_admin;
+DROP OWNED BY pgengram_admin;
 COMMIT;
 ```
 
-removes pgengram and all its records from this database, as the installing role.
+This deletes every record and cannot be undone. It also drops views and foreign
+keys of your own that refer to pgengram's tables. `DROP OWNED` removes the default
+privileges that pgengram set for its roles in this database.
 
 **Leave the five `pgengram_*` roles alone while any other database on the server
 uses pgengram.** They are shared, and a removal script for one database must not
 drop them. PostgreSQL refuses to drop a role that another database still depends
-on; do not work around that. Drop them only after the last database.
+on; do not work around that. After the last database:
+
+```sql
+DROP ROLE pgengram_host, pgengram_admin, pgengram_runtime, pgengram_exec, pgengram_owner;
+```

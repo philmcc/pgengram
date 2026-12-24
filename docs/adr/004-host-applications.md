@@ -34,6 +34,10 @@ gives them no way in.
    16. The 14/15 files leave those options out, and a trigger refuses to
    register such a login. A host application's login needs no such option:
    setting its role to `pgengram_host` gives it nothing it does not have.
+7. **A database that came from 14 or 15 stays that way.** After a move to 16 or
+   later its issuing functions still lack the options, while the ledger cannot
+   show it. The trigger therefore also checks the membership of every new
+   login. Each file refuses the server versions it is not for.
 
 ## Consequences
 

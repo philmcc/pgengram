@@ -21,8 +21,10 @@ const MinimumRenderedMajor = 14
 var ExportReadme string
 
 // PostgreSQL 16 added SET and INHERIT options to the grant of a role. These
-// are text rules, not a parser: a migration writes such a grant as one
-// statement or as one string that EXECUTE runs.
+// are text rules, not a parser, so migrations keep to a convention: such a
+// grant is one statement, or one string that EXECUTE runs, with its options
+// spelled out in it. Never build the options from a variable, and never write
+// "--" in a string that holds a grant: neither would be found here.
 var (
 	// removableGrantOptions is a grant whose options are all SET or INHERIT.
 	removableGrantOptions = regexp.MustCompile(`(?i)(\bGRANT\s[^;']*?\sTO\s[^;']*?)\s+WITH` +
@@ -34,40 +36,63 @@ var (
 	lineComment      = regexp.MustCompile(`--[^\n]*`)
 )
 
-// Render returns the migration as a file for psql: its SQL, followed by its
-// entry in the ledger with the checksum of the original. For PostgreSQL 16 and
-// later the SQL is unchanged. For 14 and 15 the SET and INHERIT options of role
-// grants are removed, and any option it cannot remove is an error. A role is
-// then inherited by a login with INHERIT only, and every member may SET ROLE.
+// Render returns the migration as a file for psql: checks that stop it before
+// it changes anything, its SQL, and its entry in the ledger with the checksum
+// of the original. For PostgreSQL 16 and later the SQL is unchanged. For 14 and
+// 15 the SET and INHERIT options of role grants are removed, and any option it
+// cannot remove is an error. A role is then inherited by a login with INHERIT
+// only, and every member may SET ROLE, so such a file refuses to run on 16.
 func Render(migration Migration, serverMajor int) (string, error) {
 	if serverMajor < MinimumRenderedMajor {
 		return "", fmt.Errorf("PostgreSQL %d is not supported: %d is the lowest", serverMajor, MinimumRenderedMajor)
 	}
 	body := migration.SQL
+	baseName := fmt.Sprintf("%03d_%s", migration.Version, migration.Name)
+	wrongServer, advice := "< 160000", "is for PostgreSQL 16 or newer; on 14 and 15 use "+baseName+".pg14.sql"
 	if serverMajor < 16 {
+		wrongServer, advice = "NOT BETWEEN 140000 AND 159999", "is for PostgreSQL 14 and 15 only; on 16 and later use "+baseName+".sql"
 		body = removableGrantOptions.ReplaceAllString(body, "$1$2")
 		for _, grant := range grantWithOptions.FindAllString(lineComment.ReplaceAllString(body, ""), -1) {
 			if !knownGrantOption.MatchString(grant) {
-				return "", fmt.Errorf("migration %03d_%s has a grant that cannot be written for PostgreSQL %d: %q",
-					migration.Version, migration.Name, serverMajor, grant)
+				return "", fmt.Errorf("migration %s has a grant that cannot be written for PostgreSQL %d: %q", baseName, serverMajor, grant)
 			}
 		}
 	}
-	return body + fmt.Sprintf(`
--- The ledger entry, with the checksum of the original %03d_%s.sql.
+	return fmt.Sprintf(checksBefore, wrongServer, advice) + body +
+		fmt.Sprintf(ledgerEntry, baseName, migration.Version, migration.Name, migration.Checksum), nil
+}
+
+const (
+	// checksBefore uses that SET LOCAL has no effect outside a transaction.
+	checksBefore = `-- Checks before anything is changed: the server version, and one transaction.
+SET LOCAL pgengram.is_in_transaction = 'yes';
+DO $$ BEGIN
+  IF pg_catalog.current_setting('server_version_num')::integer %s THEN
+    RAISE EXCEPTION 'pgengram: this file %s';
+  END IF;
+  IF pg_catalog.current_setting('pgengram.is_in_transaction', true) IS DISTINCT FROM 'yes' THEN
+    RAISE EXCEPTION 'pgengram: apply this file in one transaction, with psql --single-transaction';
+  END IF;
+END $$;
+-- The migration.
+`
+	// ledgerEntry checks the role again, in the statement that records the
+	// file: without ON_ERROR_STOP psql goes on after the checks above.
+	ledgerEntry = `
+-- The ledger entry, with the checksum of the original %s.sql.
 RESET ROLE;
 SET LOCAL ROLE pgengram_owner;
 DO $$ BEGIN
   IF current_user <> 'pgengram_owner' THEN
-    RAISE EXCEPTION 'pgengram: this file was not applied in one transaction, so its objects have the wrong owner'
-      USING HINT = 'Drop the schemas engram, engram_admin and engram_host, or restore the database, and use psql --single-transaction.';
+    RAISE EXCEPTION 'pgengram: this file was not applied in one transaction and is not recorded'
+      USING HINT = 'See "Install" and "Upgrade" in the guide for host applications.';
   END IF;
+  INSERT INTO engram.schema_migration (migration_version, migration_name, migration_checksum)
+  VALUES (%d, '%s', '%s');
 END $$;
-INSERT INTO engram.schema_migration (migration_version, migration_name, migration_checksum)
-VALUES (%d, '%s', '%s');
 RESET ROLE;
-`, migration.Version, migration.Name, migration.Version, migration.Name, migration.Checksum), nil
-}
+`
+)
 
 // Export writes every migration into the directory, which must exist: one file
 // for PostgreSQL 16 and later, one for 14 and 15, a manifest with checksums of

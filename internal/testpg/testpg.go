@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -207,6 +209,49 @@ func InstallFromFiles(t testing.TB, cluster ClusterInfo, databaseName, directory
 			done
 			rm -rf "$1"`, "sh", containerDirectory, InstallerLoginName, databaseName, map[bool]string{true: "16", false: "14"}[cluster.SupportsDeviceLogins()])
 	})
+}
+
+// StartServer starts one more disposable server, empty and with no pgengram
+// roles, and removes it at cleanup. The purpose keeps the names of two apart.
+func StartServer(t testing.TB, purpose string, serverMajor int) ClusterInfo {
+	t.Helper()
+	stateDirectory := t.TempDir()
+	run := func(arguments ...string) error {
+		command := exec.Command("scripts/testpg.sh", arguments...)
+		command.Env = append(os.Environ(), "PGENGRAM_TEST_PREFIX="+Clusters(t, 1)[0].Name+"-"+purpose, "PGENGRAM_TEST_STATE_DIR="+stateDirectory)
+		output, err := command.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("testpg.sh %v: %w: %s", arguments, err, output)
+		}
+		return nil
+	}
+	t.Cleanup(func() {
+		if err := run("down"); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := run("up", fmt.Sprint(serverMajor), "1"); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(filepath.Join(stateDirectory, "clusters.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clusters []ClusterInfo
+	if err := json.Unmarshal(contents, &clusters); err != nil || len(clusters) != 1 {
+		t.Fatalf("parse cluster file: %d clusters, %v", len(clusters), err)
+	}
+	return clusters[0]
+}
+
+// ContainerAddress returns the address at which other containers reach the server.
+func ContainerAddress(t testing.TB, cluster ClusterInfo) string {
+	t.Helper()
+	output, err := exec.Command("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cluster.Name).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(output))
 }
 
 // NewMigratedDatabase creates a database and applies every migration, from

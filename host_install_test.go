@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -247,37 +246,6 @@ func TestExportedFilesInstallAndTheGoInstallerAgrees(t *testing.T) {
 	})
 	for _, line := range differences(schemaRights(t, ctx, goAdminDSN), before) {
 		t.Errorf("differs between the two installers: %s", line)
-	}
-}
-
-// Outside a transaction SET LOCAL ROLE does nothing, and an administrator would
-// end up owning functions that run with their owner's rights. The first file
-// must then stop with an error instead of recording itself.
-func TestAnExportedFileAppliedWithoutATransactionIsNotRecorded(t *testing.T) {
-	ctx := testContext(t)
-	cluster := testpg.Clusters(t, 1)[0]
-	databaseName, adminDSN := testpg.NewDatabase(t, cluster)
-	migrationSet, err := migrate.Load(migrations.Files)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rendered, err := migrate.Render(migrationSet[0], cluster.Major)
-	if err != nil {
-		t.Fatal(err)
-	}
-	command := exec.Command("docker", "exec", "-i", cluster.Name, "psql", "-q", "-U", cluster.User, "-d", databaseName, "-v", "ON_ERROR_STOP=1", "-f", "-")
-	command.Stdin = strings.NewReader(rendered)
-	if output, err := command.CombinedOutput(); err == nil || !strings.Contains(string(output), "--single-transaction") {
-		t.Errorf("want an error that names --single-transaction, got err=%v %s", err, output)
-	}
-	connection, err := pgx.Connect(ctx, adminDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer connection.Close(ctx)
-	var recorded int
-	if err := connection.QueryRow(ctx, `SELECT count(*) FROM engram.schema_migration`).Scan(&recorded); err != nil || recorded != 0 {
-		t.Errorf("want nothing recorded, got %d err=%v", recorded, err)
 	}
 }
 

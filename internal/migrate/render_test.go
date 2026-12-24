@@ -1,6 +1,7 @@
 package migrate_test
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -27,15 +28,32 @@ func mustRender(t *testing.T, migration migrate.Migration, serverMajor int) stri
 	return rendered
 }
 
+// The original file is in the rendered one unchanged, byte for byte. Before it
+// there are only the checks, after it only the ledger entry.
 func TestRenderKeepsPostgreSQL16BodiesByteIdentical(t *testing.T) {
+	const wantBefore = `-- Checks before anything is changed: the server version, and one transaction.
+SET LOCAL pgengram.is_in_transaction = 'yes';
+DO $$ BEGIN
+  IF pg_catalog.current_setting('server_version_num')::integer < 160000 THEN
+    RAISE EXCEPTION 'pgengram: this file is for PostgreSQL 16 or newer; on 14 and 15 use FILE.pg14.sql';
+  END IF;
+  IF pg_catalog.current_setting('pgengram.is_in_transaction', true) IS DISTINCT FROM 'yes' THEN
+    RAISE EXCEPTION 'pgengram: apply this file in one transaction, with psql --single-transaction';
+  END IF;
+END $$;
+-- The migration.
+`
 	for _, migration := range loadMigrations(t) {
 		for _, serverMajor := range []int{16, 17, 18} {
-			ledgerInsert, isSamePrefix := strings.CutPrefix(mustRender(t, migration, serverMajor), migration.SQL)
-			if !isSamePrefix {
+			before, after, isUnchanged := strings.Cut(mustRender(t, migration, serverMajor), migration.SQL)
+			if !isUnchanged {
 				t.Fatalf("%03d for %d: the body was changed", migration.Version, serverMajor)
 			}
-			if !strings.Contains(ledgerInsert, "INSERT INTO engram.schema_migration") || !strings.Contains(ledgerInsert, "'"+migration.Name+"'") || !strings.Contains(ledgerInsert, "'"+migration.Checksum+"'") {
-				t.Errorf("%03d for %d: the ledger entry is incomplete: %s", migration.Version, serverMajor, ledgerInsert)
+			if want := strings.Replace(wantBefore, "FILE", fmt.Sprintf("%03d_%s", migration.Version, migration.Name), 1); before != want {
+				t.Errorf("%03d for %d: want only the checks before the body, got %s", migration.Version, serverMajor, before)
+			}
+			if !strings.HasPrefix(after, "\n-- The ledger entry") || !strings.Contains(after, "INSERT INTO engram.schema_migration") || !strings.Contains(after, "'"+migration.Name+"'") || !strings.Contains(after, "'"+migration.Checksum+"'") {
+				t.Errorf("%03d for %d: the ledger entry is incomplete: %s", migration.Version, serverMajor, after)
 			}
 		}
 	}
@@ -48,6 +66,10 @@ func TestRenderRemovesEveryGrantOptionForPostgreSQL14(t *testing.T) {
 	for _, migration := range loadMigrations(t) {
 		for _, serverMajor := range []int{14, 15} {
 			rendered := mustRender(t, migration, serverMajor)
+			_, rendered, hasChecks := strings.Cut(rendered, "\n-- The migration.\n")
+			if !hasChecks {
+				t.Fatalf("%03d for %d: the checks before the body are missing", migration.Version, serverMajor)
+			}
 			body, ledgerInsert, isRecorded := strings.Cut(rendered, "\n-- The ledger entry")
 			if !isRecorded || !strings.Contains(ledgerInsert, "'"+migration.Checksum+"'") {
 				t.Fatalf("%03d for %d: the ledger must keep the checksum of the original file", migration.Version, serverMajor)
@@ -92,7 +114,7 @@ func TestRenderFailsOnAGrantOptionItCannotRemove(t *testing.T) {
 		"GRANT SELECT ON t TO b WITH GRANT OPTION;":               "GRANT SELECT ON t TO b WITH GRANT OPTION;",
 		"-- a grant with set false\nGRANT a TO b;\nSELECT 'set';": "-- a grant with set false\nGRANT a TO b;\nSELECT 'set';",
 	} {
-		if rendered, err := render(sql, 15); err != nil || !strings.HasPrefix(rendered, want+"\n") {
+		if rendered, err := render(sql, 15); err != nil || !strings.Contains(rendered, "\n-- The migration.\n"+want+"\n") {
 			t.Errorf("%s: want %s, got %s err=%v", sql, want, rendered, err)
 		}
 	}

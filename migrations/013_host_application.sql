@@ -231,13 +231,22 @@ COMMENT ON FUNCTION engram._active_scope() IS 'The single active scope of the au
 
 -- PostgreSQL 16 can grant a role without the right to SET ROLE to it, which
 -- every device and agent login relies on. On 14 and 15 this schema serves a
--- host application only, so a login cannot be registered there. The refusal
--- undoes the login role as well, because it ends the statement that issues it.
+-- host application only, so a login cannot be registered there. A database that
+-- came from 14 or 15 keeps issuing functions without that option, so on 16 and
+-- later the membership itself is checked; the functions grant it before they
+-- register the login. The refusal undoes the login role as well, because it
+-- ends the statement that issues it.
 CREATE FUNCTION engram._login_guard() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, engram, pg_temp AS $$
 BEGIN
   IF pg_catalog.current_setting('server_version_num')::integer < 160000 THEN
     RAISE EXCEPTION 'pgengram: a device or agent login needs PostgreSQL 16 or newer' USING ERRCODE = 'PE006';
+  END IF;
+  -- One role can hold a membership several times, from different grantors.
+  IF (SELECT pg_catalog.bool_or(m.inherit_option) AND NOT pg_catalog.bool_or(m.set_option OR m.admin_option)
+        FROM pg_catalog.pg_auth_members m
+       WHERE m.member = NEW.login_oid AND m.roleid = 'pgengram_runtime'::pg_catalog.regrole) IS NOT TRUE THEN
+    RAISE EXCEPTION 'pgengram: this login could use SET ROLE or would not inherit its rights; a database installed on PostgreSQL 14 or 15 is for a host application only' USING ERRCODE = 'PE006';
   END IF;
   RETURN NEW;
 END $$;

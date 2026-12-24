@@ -5,7 +5,7 @@ CLUSTER_FILE := $(CURDIR)/.local/testpg/clusters.json
 DB_ENV := PGENGRAM_TEST_CLUSTER_FILE=$(CLUSTER_FILE) PGENGRAM_REQUIRE_DB=1
 
 # The tests of host mode, found by name so that a new one is never left out.
-HOST_TESTS := $(shell sed -n 's/^func \(Test[A-Za-z0-9_]*\).*/\1/p' host_test.go host_install_test.go | paste -sd'|' -)
+HOST_TESTS := $(shell sed -n 's/^func \(Test[A-Za-z0-9_]*\).*/\1/p' host_test.go host_install_test.go host_move_test.go | paste -sd'|' -)
 
 .PHONY: build fmt-check vet test test-host verify verify-host verify-all verify-pooler
 

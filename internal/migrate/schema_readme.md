@@ -14,9 +14,11 @@ role every time:
 
     psql -v ON_ERROR_STOP=1 --single-transaction -f 001_bootstrap.sql "$DATABASE"
 
-Never leave out `--single-transaction`: the files use `SET LOCAL ROLE`, which
-does nothing outside a transaction, so the objects would belong to the wrong
-role. Such a file ends with an error and is not recorded.
+Never leave out `ON_ERROR_STOP` or `--single-transaction`: the files use `SET
+LOCAL ROLE`, which does nothing outside a transaction, so the objects would
+belong to the wrong role. With both options, a file that is applied in the wrong
+way or on the wrong server version stops before it changes anything, and any
+other failure undoes the whole file.
 
 The installing role needs no superuser right. It must
 
@@ -30,4 +32,10 @@ files with a higher version than
 
     SELECT max(migration_version) FROM engram.schema_migration;
 
-A file that was applied before fails and changes nothing.
+A file that was applied before fails and changes nothing. Take a backup before
+an upgrade: it is the only way back. Never drop the schemas to try again, which
+deletes every record.
+
+A database that moved from PostgreSQL 14 or 15 to a later version takes the
+`.sql` files from then on, and stays for a host application only. The guide has
+the steps of such a move.
