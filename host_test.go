@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -979,17 +980,41 @@ func (content *hostContent) mustUseEveryOperation(t testing.TB, ctx context.Cont
 	mustHostCall(t, ctx, caller, content.workspaceKey, "another person", "open_case", fields{"request_id": newRequestID(), "title": "Fresh"})
 }
 
-// assertErased wants no trace of the content, the target's id in the ledger
-// only, and no receipt for a write of the target.
-func assertErased(t testing.TB, ctx context.Context, caller pgx.Tx, erased *hostContent, targetID string, requestIDs []string) {
+// assertFlaggedClaims wants the case's one source_reverted event to name
+// exactly these claims, and to have no such list when there are none.
+func assertFlaggedClaims(t testing.TB, ctx context.Context, caller rowQuerier, caseID string, wantClaimIDs ...string) {
+	t.Helper()
+	var hasList bool
+	var claimIDs []string
+	if err := caller.QueryRow(ctx, `SELECT payload ? 'flagged_claims', ARRAY(SELECT jsonb_array_elements_text(payload -> 'flagged_claims'))
+		FROM engram.case_event WHERE case_id = $1::uuid AND event_kind = 'source_reverted' AND summary = 'reverted'`, caseID).Scan(&hasList, &claimIDs); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(claimIDs)
+	slices.Sort(wantClaimIDs)
+	if hasList != (len(wantClaimIDs) > 0) || !slices.Equal(claimIDs, wantClaimIDs) {
+		t.Errorf("flagged claims: want %v, got %v (list present: %v)", wantClaimIDs, claimIDs, hasList)
+	}
+}
+
+// assertErased wants no trace of the content, the first id, which is the
+// target's, in the ledger only, the others nowhere, and no receipt for a write
+// of the target.
+func assertErased(t testing.TB, ctx context.Context, caller pgx.Tx, erased *hostContent, erasedIDs []string, requestIDs []string) {
 	t.Helper()
 	for name, secret := range map[string]string{"text": erased.marker, "commit": erased.commit} {
 		if places := columnsHolding(t, ctx, caller, secret); len(places) != 0 {
 			t.Errorf("the erased %s is still in %v", name, places)
 		}
 	}
-	if places := columnsHolding(t, ctx, caller, targetID); len(places) != 1 || places[0] != "erasure.target_id" {
-		t.Errorf("the erased id must be in the ledger only, got %v", places)
+	for index, erasedID := range erasedIDs {
+		var wantPlaces []string
+		if index == 0 {
+			wantPlaces = []string{"erasure.target_id"}
+		}
+		if places := columnsHolding(t, ctx, caller, erasedID); !slices.Equal(places, wantPlaces) {
+			t.Errorf("erased id %d: want it in %v only, got %v", index, wantPlaces, places)
+		}
 	}
 	var receipts int
 	if err := caller.QueryRow(ctx, `SELECT count(*) FROM engram.receipt WHERE request_id = ANY ($1::uuid[])`, requestIDs).Scan(&receipts); err != nil || receipts != 0 {
@@ -1006,6 +1031,10 @@ func TestHostEraseRemovesContentEverywhereAndKeepsOnlyTheLedger(t *testing.T) {
 	// The erased case also writes into the kept one: it flags a claim, rules
 	// one out, and has its own claim named and linked there.
 	hypothesisID := kept.mustRecordClaim(t, ctx, hostPool, fields{"kind": "hypothesis", "links": []fields{{"to_claim": erased.claimID, "relation": "depends_on"}}})
+	// The kept case flags the erased claim among its own.
+	kept.mustCheckpoint(t, ctx, hostPool, fields{"kind": "source_reverted", "summary": "reverted", "reverted_commit": testpg.RandomToken(20),
+		"affected_claims": []string{kept.claimID, erased.claimID}})
+	assertFlaggedClaims(t, ctx, deployment.AdminPool, kept.caseID, kept.claimID, erased.claimID, hypothesisID)
 	erased.mustCheckpoint(t, ctx, hostPool, fields{"kind": "source_reverted", "summary": "reverted " + erased.marker, "reverted_commit": erased.commit,
 		"affected_claims": []string{kept.claimID}})
 	erased.mustCheckpoint(t, ctx, hostPool, fields{"kind": "hypothesis_ruled_out", "claim_id": hypothesisID, "reason": "no: " + erased.marker,
@@ -1045,7 +1074,8 @@ func TestHostEraseRemovesContentEverywhereAndKeepsOnlyTheLedger(t *testing.T) {
 	if _, err := restored.Exec(ctx, `SELECT engram_admin.reapply_erasures($1::text::jsonb)`, ledger); err != nil {
 		t.Fatal(err)
 	}
-	assertErased(t, ctx, restored, erased, erased.caseID, erased.requestIDs)
+	assertErased(t, ctx, restored, erased, []string{erased.caseID, erased.claimID}, erased.requestIDs)
+	assertFlaggedClaims(t, ctx, restored, kept.caseID, kept.claimID, hypothesisID)
 	if err := restored.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1057,7 +1087,8 @@ func TestHostEraseRemovesContentEverywhereAndKeepsOnlyTheLedger(t *testing.T) {
 	if removed["work_case"] != 1 || removed["case_event"] != 4 || removed["claim"] != 1 || removed["claim_revision"] != 2 || removed["case_event_blanked"] != 1 {
 		t.Errorf("row counts: %v", removed)
 	}
-	assertErased(t, ctx, mustBegin(t, ctx, deployment.AdminPool), erased, erased.caseID, erased.requestIDs)
+	assertErased(t, ctx, mustBegin(t, ctx, deployment.AdminPool), erased, []string{erased.caseID, erased.claimID}, erased.requestIDs)
+	assertFlaggedClaims(t, ctx, deployment.AdminPool, kept.caseID, kept.claimID, hypothesisID)
 	if entries := adminCount(t, ctx, deployment, `SELECT count(*) FROM engram.erasure WHERE target_kind = 'case'`); entries != 1 {
 		t.Errorf("want one ledger entry, got %d", entries)
 	}
@@ -1087,6 +1118,10 @@ func TestHostEraseOfAClaimLeavesItsCaseUsable(t *testing.T) {
 	erased := &hostContent{marker: canary(""), commit: testpg.RandomToken(20), workspaceKey: "team", personKey: "bob", caseID: kept.caseID, revision: kept.revision}
 	erased.claimID = erased.mustRecordClaim(t, ctx, hostPool, fields{"links": []fields{{"to_claim": kept.claimID, "relation": "supports"}}})
 	claimRequestIDs := erased.requestIDs
+	kept.mustCheckpoint(t, ctx, hostPool, fields{"kind": "source_reverted", "summary": "reverted", "reverted_commit": testpg.RandomToken(20),
+		"affected_claims": []string{erased.claimID}})
+	assertFlaggedClaims(t, ctx, deployment.AdminPool, kept.caseID, erased.claimID)
+	erased.revision = kept.revision
 	erased.mustCheckpoint(t, ctx, hostPool, fields{"kind": "hypothesis_ruled_out", "claim_id": erased.claimID, "summary": "ruled out " + erased.marker,
 		"reason": "no: " + erased.marker, "next_step": "next " + erased.marker, "evidence": erased.evidence("against-")})
 	kept.revision = erased.revision
@@ -1098,7 +1133,8 @@ func TestHostEraseOfAClaimLeavesItsCaseUsable(t *testing.T) {
 	if removed["claim"] != 1 || removed["claim_revision"] != 2 || removed["case_event_blanked"] != 1 || removed["work_case"] != 0 {
 		t.Errorf("row counts: %v", removed)
 	}
-	assertErased(t, ctx, mustBegin(t, ctx, deployment.AdminPool), erased, erased.claimID, claimRequestIDs)
+	assertErased(t, ctx, mustBegin(t, ctx, deployment.AdminPool), erased, []string{erased.claimID}, claimRequestIDs)
+	assertFlaggedClaims(t, ctx, deployment.AdminPool, kept.caseID)
 	kept.mustUseEveryOperation(t, ctx, hostPool)
 }
 
@@ -1386,41 +1422,48 @@ func TestHostEraseLeavesAnotherPersonsWriteWithTheSameRequestID(t *testing.T) {
 	}
 }
 
-func TestTwoHostErasuresOfOneTargetAtOnce(t *testing.T) {
-	ctx := testContext(t)
-	deployment, hostPool := newHostDatabase(t, ctx, "team")
-	content := mustSeedHostContent(t, ctx, hostPool, "team", "ann")
-	_, unknownID := hostErase(ctx, hostPool, "team", "case", newRequestID())
-	var wanted *pgconn.PgError
-	if !errors.As(unknownID, &wanted) || wanted.Code != "PE004" {
-		t.Fatalf("a random id: want PE004, got %v", unknownID)
-	}
-	for _, target := range [][2]string{{"claim", content.claimID}, {"case", content.caseID}} {
-		first := mustBegin(t, ctx, hostPool)
-		removed, err := hostErase(ctx, first, "team", target[0], target[1])
-		if err != nil {
-			t.Fatal(err)
-		}
-		secondDone := make(chan error, 1)
-		go func() {
-			_, err := hostErase(ctx, hostPool, "team", target[0], target[1])
-			secondDone <- err
-		}()
-		mustWaitForLock(t, ctx, deployment, secondDone)
-		if err := first.Commit(ctx); err != nil {
-			t.Fatal(err)
-		}
-		var refused *pgconn.PgError
-		if err := <-secondDone; !errors.As(err, &refused) || refused.Code != wanted.Code || refused.Message != wanted.Message || refused.Detail != wanted.Detail || refused.Hint != wanted.Hint {
-			t.Errorf("the second erasure of a %s: want %v, got %v", target[0], wanted, err)
-		}
-		// The ledger keeps what the first erasure removed.
-		if counted := adminCount(t, ctx, deployment, `SELECT (removed ->> $2)::integer FROM engram.erasure WHERE target_id = $1::uuid`,
-			target[1], map[string]string{"claim": "claim", "case": "work_case"}[target[0]]); counted != 1 || len(removed) == 0 {
-			t.Errorf("the ledger entry for the %s must keep its counts, got %d", target[0], counted)
-		}
-	}
-	if places := columnsHolding(t, ctx, deployment.AdminPool, content.marker); len(places) != 0 {
-		t.Errorf("the erased text is still in %v", places)
+func TestTwoErasuresOfOneTargetAtOnce(t *testing.T) {
+	for name, statement := range map[string]string{
+		"host":  `SELECT engram_host.erase('team', $1, $2::uuid)::text`,
+		"owner": `SELECT engram_admin.erase(hw.workspace_id, hw.project_id, $1, $2::uuid)::text FROM engram.host_workspace hw`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			deployment, hostPool := newHostDatabase(t, ctx, "team")
+			pool := map[string]*pgxpool.Pool{"host": hostPool, "owner": deployment.AdminPool}[name]
+			content := mustSeedHostContent(t, ctx, hostPool, "team", "ann")
+			erase := func(caller rowQuerier, targetKind, targetID string) error {
+				var result string
+				return caller.QueryRow(ctx, statement, targetKind, targetID).Scan(&result)
+			}
+			var wanted *pgconn.PgError
+			if err := erase(pool, "case", newRequestID()); !errors.As(err, &wanted) || wanted.Code != "PE004" {
+				t.Fatalf("a random id: want PE004, got %v", err)
+			}
+			for _, target := range [][2]string{{"claim", content.claimID}, {"case", content.caseID}} {
+				first := mustBegin(t, ctx, pool)
+				if err := erase(first, target[0], target[1]); err != nil {
+					t.Fatal(err)
+				}
+				secondDone := make(chan error, 1)
+				go func() { secondDone <- erase(pool, target[0], target[1]) }()
+				mustWaitForLock(t, ctx, deployment, secondDone)
+				if err := first.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				var refused *pgconn.PgError
+				if err := <-secondDone; !errors.As(err, &refused) || refused.Code != wanted.Code || refused.Message != wanted.Message || refused.Detail != wanted.Detail || refused.Hint != wanted.Hint {
+					t.Errorf("the second erasure of a %s: want %v, got %v", target[0], wanted, err)
+				}
+				// The ledger keeps what the first erasure removed.
+				if counted := adminCount(t, ctx, deployment, `SELECT (removed ->> $2)::integer FROM engram.erasure WHERE target_id = $1::uuid`,
+					target[1], map[string]string{"claim": "claim", "case": "work_case"}[target[0]]); counted != 1 {
+					t.Errorf("the ledger entry for the %s must keep its counts, got %d", target[0], counted)
+				}
+			}
+			if places := columnsHolding(t, ctx, deployment.AdminPool, content.marker); len(places) != 0 {
+				t.Errorf("the erased text is still in %v", places)
+			}
+		})
 	}
 }

@@ -127,13 +127,25 @@ What is removed:
   case gave are removed.
 - A **claim**: the claim with the same derived records. Events in its case
   that quoted it are blanked (`[erased]`), not removed, so the case keeps
-  its revision numbering. If such an event set the case's next step, the
-  next step is cleared.
+  its revision numbering. Their text, session label, commit, branch and paths
+  go. If such an event set the case's next step, the next step is cleared.
+  An event that only flagged the claim for review stays, without its id.
 - A **whole project**: all of the above for every case and claim. The
   project and its device logins stay.
 
 What is kept: one ledger row with the erased id, the time and row counts.
 No titles or text.
+
+Erasures made before migration 013 left some details behind: the commit and
+branch on events blanked with a claim, the commit, branch and paths on the
+revision with which an erased case ruled out a claim elsewhere, and the id of an
+erased claim in events that had flagged it. Upgrading does not remove them, and
+they cannot be erased by erasing again, because the target no longer exists.
+Only erasing what still holds them does: the case of the event, the claim that
+was ruled out, or the whole project.
+
+An erasure can fail with a deadlock (SQLSTATE 40P01) while others write to the
+same project. Nothing has been removed then; run it again.
 
 Not covered: copies outside the database (exports, backups, an agent's own
 transcript or memory, a device that already read the record). Inside the

@@ -111,23 +111,41 @@ CREATE POLICY exec_read ON engram.host_scope FOR SELECT TO pgengram_exec
          AND transaction_id = pg_catalog.pg_current_xact_id_if_assigned()
          AND server_started_at = pg_catalog.pg_postmaster_start_time());
 
--- The identity tables, as 001 opens them to a device login. The policy above
--- leaves these subqueries the row of the running call, or none.
+-- The row of the running call, or a row of NULLs. The policies below call this
+-- for every login. Reading host_scope in each of them had PostgreSQL plan that
+-- subquery again and again, which cost a device login's reads about a tenth of
+-- their time. It runs with the rights of its caller, under the policy above.
+CREATE FUNCTION engram._host_scope() RETURNS engram.host_scope
+LANGUAGE plpgsql STABLE SET search_path = pg_catalog, engram, pg_temp AS $$
+DECLARE
+  found_scope engram.host_scope;
+BEGIN
+  -- Writing the row gave the transaction an id, so without one there is no row.
+  IF pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL THEN
+    SELECT hs.* INTO found_scope FROM engram.host_scope hs;
+  END IF;
+  RETURN found_scope;
+END $$;
+COMMENT ON FUNCTION engram._host_scope() IS 'The scope of the host application''s call that is running in this transaction, or NULLs. The three conditions are in the policy of host_scope.';
+GRANT EXECUTE ON FUNCTION engram._host_scope() TO pgengram_exec;
+
+-- The identity tables, as 001 opens them to a device login. Without a running
+-- call every comparison is with NULL, and no row is opened.
 CREATE POLICY exec_read_host ON engram.deployment FOR SELECT TO pgengram_exec
-  USING (EXISTS (SELECT 1 FROM engram.host_scope));
+  USING ((engram._host_scope()).workspace_id IS NOT NULL);
 CREATE POLICY exec_read_host ON engram.workspace FOR SELECT TO pgengram_exec
-  USING (workspace_id IN (SELECT hs.workspace_id FROM engram.host_scope hs));
+  USING (workspace_id = (engram._host_scope()).workspace_id);
 CREATE POLICY exec_read_host ON engram.principal FOR SELECT TO pgengram_exec
-  USING (workspace_id IN (SELECT hs.workspace_id FROM engram.host_scope hs));
+  USING (workspace_id = (engram._host_scope()).workspace_id);
 CREATE POLICY exec_read_host ON engram.device FOR SELECT TO pgengram_exec
-  USING ((workspace_id, device_id) IN (SELECT hs.workspace_id, hs.device_id FROM engram.host_scope hs));
+  USING (workspace_id = (engram._host_scope()).workspace_id AND device_id = (engram._host_scope()).device_id);
 CREATE POLICY exec_read_host ON engram.grant_entry FOR SELECT TO pgengram_exec
-  USING ((workspace_id, project_id, principal_id) IN
-         (SELECT hs.workspace_id, hs.project_id, hs.principal_id FROM engram.host_scope hs));
+  USING (workspace_id = (engram._host_scope()).workspace_id AND project_id = (engram._host_scope()).project_id
+         AND principal_id = (engram._host_scope()).principal_id);
 CREATE POLICY exec_read_host ON engram.personal_share FOR SELECT TO pgengram_exec
-  USING ((workspace_id, recipient_project_id) IN (SELECT hs.workspace_id, hs.project_id FROM engram.host_scope hs));
+  USING (workspace_id = (engram._host_scope()).workspace_id AND recipient_project_id = (engram._host_scope()).project_id);
 CREATE POLICY exec_read_host ON engram.project FOR SELECT TO pgengram_exec
-  USING ((workspace_id, project_id) IN (SELECT hs.workspace_id, hs.project_id FROM engram.host_scope hs));
+  USING (workspace_id = (engram._host_scope()).workspace_id AND project_id = (engram._host_scope()).project_id);
 
 -- As in 010, with the branch for a host application added.
 CREATE OR REPLACE FUNCTION engram._active_scope()
@@ -170,23 +188,23 @@ BEGIN
 
   IF pg_catalog.current_setting('engram.cross_project_read', true) = 'on' THEN
     RETURN QUERY
-  SELECT al.workspace_id, pr.project_id, al.principal_id, al.device_id,
-         ARRAY['read'], dv.allows_borrowed_reads, ws.workspace_policy
-    FROM engram.agent_login al
-    JOIN engram.device dv ON dv.workspace_id = al.workspace_id AND dv.device_id = al.device_id
-    JOIN engram.workspace ws ON ws.workspace_id = al.workspace_id
-    JOIN engram.project pr ON pr.workspace_id = al.workspace_id AND pr.project_id = engram._pinned_project()
-                          AND pr.enrolment_mode = 'automatic'
-   WHERE ws.workspace_policy = 'personal' AND ws.cross_project_reads
-     AND dv.allows_borrowed_reads
-     AND al.login_name = session_user
-     AND al.login_oid = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = session_user)
-     AND al.revoked_at IS NULL AND (al.expires_at IS NULL OR al.expires_at > pg_catalog.now())
-     AND dv.revoked_at IS NULL
-     AND NOT EXISTS (SELECT 1 FROM engram.grant_entry ge
-                      WHERE ge.workspace_id = al.workspace_id AND ge.project_id = pr.project_id
-                        AND ge.principal_id = al.principal_id)
-     AND (SELECT d.deployment_mode FROM engram.deployment d) = 'standard';
+    SELECT al.workspace_id, pr.project_id, al.principal_id, al.device_id,
+           ARRAY['read'], dv.allows_borrowed_reads, ws.workspace_policy
+      FROM engram.agent_login al
+      JOIN engram.device dv ON dv.workspace_id = al.workspace_id AND dv.device_id = al.device_id
+      JOIN engram.workspace ws ON ws.workspace_id = al.workspace_id
+      JOIN engram.project pr ON pr.workspace_id = al.workspace_id AND pr.project_id = engram._pinned_project()
+                            AND pr.enrolment_mode = 'automatic'
+     WHERE ws.workspace_policy = 'personal' AND ws.cross_project_reads
+       AND dv.allows_borrowed_reads
+       AND al.login_name = session_user
+       AND al.login_oid = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = session_user)
+       AND al.revoked_at IS NULL AND (al.expires_at IS NULL OR al.expires_at > pg_catalog.now())
+       AND dv.revoked_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM engram.grant_entry ge
+                        WHERE ge.workspace_id = al.workspace_id AND ge.project_id = pr.project_id
+                          AND ge.principal_id = al.principal_id)
+       AND (SELECT d.deployment_mode FROM engram.deployment d) = 'standard';
   END IF;
 
   -- A call by a host application: the one row that engram_host.call wrote in
@@ -195,33 +213,37 @@ BEGIN
   -- id, so a transaction without one, such as a device's read, has no row.
   IF pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL THEN
     RETURN QUERY
-  SELECT hs.workspace_id, hs.project_id, hs.principal_id, hs.device_id,
-         ge.capabilities, dv.allows_borrowed_reads, ws.workspace_policy
-    FROM engram.host_scope hs
-    JOIN engram.device dv ON dv.workspace_id = hs.workspace_id AND dv.device_id = hs.device_id
-    JOIN engram.grant_entry ge ON ge.workspace_id = hs.workspace_id AND ge.project_id = hs.project_id
-                              AND ge.principal_id = hs.principal_id
-    JOIN engram.workspace ws ON ws.workspace_id = hs.workspace_id
-   WHERE hs.backend_pid       = pg_catalog.pg_backend_pid()
-     AND hs.transaction_id    = pg_catalog.pg_current_xact_id_if_assigned()
-     AND hs.server_started_at = pg_catalog.pg_postmaster_start_time()
-     AND dv.revoked_at IS NULL
-     AND ge.revoked_at IS NULL AND (ge.expires_at IS NULL OR ge.expires_at > pg_catalog.now());
+    SELECT hs.workspace_id, hs.project_id, hs.principal_id, hs.device_id,
+           ge.capabilities, dv.allows_borrowed_reads, ws.workspace_policy
+      FROM engram.host_scope hs
+      JOIN engram.device dv ON dv.workspace_id = hs.workspace_id AND dv.device_id = hs.device_id
+      JOIN engram.grant_entry ge ON ge.workspace_id = hs.workspace_id AND ge.project_id = hs.project_id
+                                AND ge.principal_id = hs.principal_id
+      JOIN engram.workspace ws ON ws.workspace_id = hs.workspace_id
+     WHERE hs.backend_pid       = pg_catalog.pg_backend_pid()
+       AND hs.transaction_id    = pg_catalog.pg_current_xact_id_if_assigned()
+       AND hs.server_started_at = pg_catalog.pg_postmaster_start_time()
+       AND dv.revoked_at IS NULL
+       AND ge.revoked_at IS NULL AND (ge.expires_at IS NULL OR ge.expires_at > pg_catalog.now());
   END IF;
 END $$;
 COMMENT ON FUNCTION engram._active_scope() IS 'The single active scope of the authenticated login, or no row. A per-project login has its one project. An agent login has the pinned project, when it is automatic, in its workspace and granted to its principal, in a standard deployment. During a cross-project call (engram.cross_project_read) an ungranted automatic project of a personal workspace that allows it is admitted for reading only. During engram_host.call, the workspace and person that call states.';
 
--- Erasing left the commit, branch and paths that a caller reported with an
--- erased event: on the event itself where it is blanked in place, and on the
--- revision with which an erased case ruled out a claim that stays.
+-- Erasing left the commit, branch and paths that a caller reported: on an
+-- event that is blanked in place, and on the revision with which an erased case
+-- ruled out a claim that stays. The two functions below clear them.
 GRANT UPDATE (source_commit, source_branch) ON engram.case_event TO pgengram_admin;
 GRANT UPDATE (source_commit, source_branch, source_paths) ON engram.claim_revision TO pgengram_admin;
 
--- As in 006, except that receipts and claim revisions are matched on the
--- writer and the request id together. A receipt is unique by both: two people
--- in one project may use the same request id, which is ordinary where a host
--- application states the person. Matching the request id alone removed the
--- other person's receipt and evidence and blanked the reason of their claim.
+-- _erase_claims and _erase are as in 006, except for four things.
+--   Receipts and claim revisions are matched on the writer and the request id
+--   together. A receipt is unique by both: two people in one project may use
+--   the same request id, which is ordinary where a host application states the
+--   person. Matching the request id alone removed the other person's receipt
+--   and evidence and blanked the reason of their claim.
+--   The commit, branch and paths above are cleared.
+--   An erased claim's id is taken out of the events that flagged it.
+--   A claim is locked before it is erased.
 CREATE OR REPLACE FUNCTION engram_admin._erase_claims(p_workspace_id uuid, p_project_id uuid, p_claim_ids uuid[])
 RETURNS jsonb
 LANGUAGE plpgsql SET search_path = pg_catalog, engram, pg_temp AS $$
@@ -283,9 +305,19 @@ BEGIN
                   WHERE ce.workspace_id = wc.workspace_id AND ce.project_id = wc.project_id AND ce.case_id = wc.case_id
                     AND ce.event_id = ANY (blanked_event_ids) AND ce.seq = wc.next_step_seq);
   UPDATE engram.case_event ce
-     SET summary = '[erased]', payload = pg_catalog.jsonb_build_object('erased', true), session_label = NULL
+     SET summary = '[erased]', payload = pg_catalog.jsonb_build_object('erased', true), session_label = NULL,
+         source_commit = NULL, source_branch = NULL
    WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id AND ce.event_id = ANY (blanked_event_ids);
   GET DIAGNOSTICS events_blanked = ROW_COUNT;
+  -- An event that only flagged an erased claim for review stays, without its id.
+  UPDATE engram.case_event ce
+     SET payload = (ce.payload - 'flagged_claims') || coalesce(
+           (SELECT pg_catalog.jsonb_build_object('flagged_claims', pg_catalog.jsonb_agg(flagged.claim_id ORDER BY flagged.position))
+              FROM pg_catalog.jsonb_array_elements_text(ce.payload -> 'flagged_claims') WITH ORDINALITY AS flagged(claim_id, position)
+             WHERE flagged.claim_id <> ALL (p_claim_ids::text[])
+            HAVING pg_catalog.count(*) > 0), '{}'::jsonb)
+   WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id
+     AND ce.payload -> 'flagged_claims' ?| p_claim_ids::text[];
   evidence_removed := engram_admin._remove_unused_evidence(p_workspace_id, p_project_id, evidence_ids);
 
   RETURN pg_catalog.jsonb_build_object('claim', claims_removed, 'claim_revision', revisions_removed, 'support', support_removed,
@@ -309,8 +341,11 @@ DECLARE
   target_exists boolean;
 BEGIN
   IF p_target_kind = 'claim' THEN
-    SELECT EXISTS (SELECT 1 FROM engram.claim c WHERE c.workspace_id = p_workspace_id AND c.project_id = p_project_id AND c.claim_id = p_target_id)
-      INTO target_exists;
+    -- The lock makes a second erasure wait and then find nothing, so that it
+    -- does not overwrite the ledger's row counts with zeros.
+    PERFORM 1 FROM engram.claim c
+      WHERE c.workspace_id = p_workspace_id AND c.project_id = p_project_id AND c.claim_id = p_target_id FOR UPDATE;
+    target_exists := FOUND;
     IF target_exists THEN
       removed := engram_admin._erase_claims(p_workspace_id, p_project_id, ARRAY[p_target_id]);
     END IF;
@@ -347,7 +382,7 @@ BEGIN
                         AND (cr.source_actor_principal_id, cr.request_id) IN
                             (SELECT w.writer_id, w.request_id FROM ROWS FROM (pg_catalog.unnest(writer_ids), pg_catalog.unnest(request_ids)) AS w(writer_id, request_id)));
       UPDATE engram.claim_revision cr
-         SET reason = '[erased]', session_label = NULL
+         SET reason = '[erased]', session_label = NULL, source_commit = NULL, source_branch = NULL, source_paths = '{}'::text[]
        WHERE cr.workspace_id = p_workspace_id AND cr.project_id = p_project_id
          AND (cr.source_actor_principal_id, cr.request_id) IN
              (SELECT w.writer_id, w.request_id FROM ROWS FROM (pg_catalog.unnest(writer_ids), pg_catalog.unnest(request_ids)) AS w(writer_id, request_id));
@@ -393,54 +428,6 @@ BEGIN
   removed := removed || pg_catalog.jsonb_build_object('case_event', events_removed, 'work_case', cases_removed,
                           'subject', engram_admin._remove_unused_subjects(p_workspace_id, p_project_id));
   RETURN pg_catalog.jsonb_build_object('found', true, 'removed', removed);
-END $$;
-
--- As in 007, with the two updates of provenance added. Erasing and applying
--- the ledger after a restore both come through here.
-CREATE OR REPLACE FUNCTION engram_admin._erase_any(p_workspace_id uuid, p_project_id uuid, p_target_kind text, p_target_id uuid, p_strict boolean)
-RETURNS jsonb
-LANGUAGE plpgsql SET search_path = pg_catalog, engram, pg_temp AS $$
-DECLARE
-  outcome jsonb;
-  session_outcome jsonb;
-BEGIN
-  IF p_target_kind = 'session' THEN
-    IF NOT EXISTS (SELECT 1 FROM engram.agent_session s
-                    WHERE s.workspace_id = p_workspace_id AND s.project_id = p_project_id AND s.session_id = p_target_id) THEN
-      IF p_strict THEN
-        RAISE EXCEPTION 'pgengram: nothing with that id in that project' USING ERRCODE = 'PE004';
-      END IF;
-      RETURN pg_catalog.jsonb_build_object('found', false);
-    END IF;
-    outcome := pg_catalog.jsonb_build_object('found', true,
-                 'removed', engram_admin._erase_sessions(p_workspace_id, p_project_id, p_target_id));
-  ELSE
-    IF p_target_kind = 'case' THEN
-      -- Before the events go, because they name the revisions. The lock, which
-      -- _erase takes as well, keeps another event from being added meanwhile.
-      PERFORM 1 FROM engram.work_case wc
-        WHERE wc.workspace_id = p_workspace_id AND wc.project_id = p_project_id AND wc.case_id = p_target_id FOR UPDATE;
-      UPDATE engram.claim_revision cr
-         SET source_commit = NULL, source_branch = NULL, source_paths = '{}'::text[]
-       WHERE cr.workspace_id = p_workspace_id AND cr.project_id = p_project_id
-         AND (cr.request_id, cr.source_actor_principal_id) IN
-             (SELECT ce.request_id, ce.actor_principal_id FROM engram.case_event ce
-               WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id AND ce.case_id = p_target_id);
-    END IF;
-    outcome := engram_admin._erase(p_workspace_id, p_project_id, p_target_kind, p_target_id, p_strict);
-    IF p_target_kind = 'project' AND (outcome ->> 'found')::boolean THEN
-      session_outcome := engram_admin._erase_sessions(p_workspace_id, p_project_id, NULL);
-      outcome := pg_catalog.jsonb_set(outcome, '{removed}', coalesce(outcome -> 'removed', '{}'::jsonb) || session_outcome);
-    END IF;
-  END IF;
-  -- Only blanking writes this payload, so it finds the blanked events, those
-  -- of earlier erasures included.
-  UPDATE engram.case_event ce
-     SET source_commit = NULL, source_branch = NULL
-   WHERE ce.workspace_id = p_workspace_id AND ce.project_id = p_project_id
-     AND ce.payload = pg_catalog.jsonb_build_object('erased', true)
-     AND (ce.source_commit IS NOT NULL OR ce.source_branch IS NOT NULL);
-  RETURN outcome;
 END $$;
 
 GRANT USAGE, CREATE ON SCHEMA engram_host TO pgengram_admin;
@@ -632,7 +619,7 @@ BEGIN
   END IF;
   RETURN QUERY SELECT exported.record FROM engram_admin.export_project(target.workspace_id, target.project_id) AS exported(record);
 END $$;
-COMMENT ON FUNCTION engram_host.export(text) IS 'Every stored record of the workspace of a key, one JSON object per row, as engram_admin.export_project returns them. PE004 for an unknown workspace key.';
+COMMENT ON FUNCTION engram_host.export(text) IS 'Every stored record of the workspace of a key, one JSON object per row, as engram_admin.export_project returns them. Leaves out the workspace key and which key belongs to which person. People appear by id and name; the name is the key itself, or the start of it when the key is longer than 200 characters. PE004 for an unknown workspace key.';
 
 GRANT EXECUTE ON FUNCTION engram_host.ensure_workspace(text, text), engram_host.call(text, text, text, jsonb),
                           engram_host.erase(text, text, uuid), engram_host.export(text) TO pgengram_host;
